@@ -167,3 +167,48 @@ test("登录入口：mode=qr 走扫码流程，缺省走浏览器流程", async 
   assert.equal((await post({})).status, 200)
   assert.deepEqual(fakeManager.loginModes.slice(-2), ["qr", "browser"])
 })
+
+test("多个宿主抢同一端口：占用者是本插件时复用，不报错也不重复绑定", async () => {
+  const { createServer } = await import("node:http")
+  // 模拟另一个 magpie 宿主已经把工作台绑在该端口上
+  const other = createServer((req, res) => {
+    if (req.url === "/api/hello") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ plugin: "magpie-xiaoyiwork-unified", version: "test" }))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
+  const port = other.address().port
+  try {
+    const reused = await startPanelServer({ manager: fakeManager, port })
+    assert.equal(reused.reused, true, "占用者是本插件时应复用")
+    assert.equal(reused.address, `http://127.0.0.1:${port}`)
+    await reused.close()
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/hello`)).status, 200, "复用的句柄关闭不应停掉原实例")
+  } finally {
+    await new Promise((resolve) => other.close(resolve))
+  }
+})
+
+test("端口被别的程序占用：明确报错，不冒充就绪", async () => {
+  const { createServer } = await import("node:http")
+  const other = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ plugin: "someone-else" }))
+  })
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
+  const port = other.address().port
+  try {
+    await assert.rejects(() => startPanelServer({ manager: fakeManager, port }), (err) => err.code === "EADDRINUSE")
+  } finally {
+    await new Promise((resolve) => other.close(resolve))
+  }
+})
+
+test("/api/hello 报 package.json 的真实版本", async () => {
+  const body = await (await fetch(`${base}/api/hello`)).json()
+  const pkg = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal(body.version, pkg.version)
+})

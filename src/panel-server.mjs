@@ -4,6 +4,27 @@ import { readFile } from "node:fs/promises"
 
 const servers = new Map()
 const equal = (a,b) => { const x=Buffer.from(String(a || "")), y=Buffer.from(b); return x.length === y.length && timingSafeEqual(x,y) }
+
+// 是否已经有一个本插件的工作台占着该端口（其它宿主实例绑的）。
+async function oursOn(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/hello`, { signal: AbortSignal.timeout(1500) })
+    if (!res.ok) return false
+    const body = await res.json()
+    return body?.plugin === "magpie-xiaoyiwork-unified"
+  } catch {
+    return false
+  }
+}
+
+async function packageVersion() {
+  try {
+    const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
+    return String(pkg.version || "1.0.0")
+  } catch {
+    return "1.0.0"
+  }
+}
 async function jsonBody(req) {
   if (!String(req.headers["content-type"] || "").startsWith("application/json")) throw Object.assign(new Error("请使用 JSON 请求"), { status: 415 })
   const chunks = []; let length = 0
@@ -36,7 +57,7 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
       res.writeHead(200, {"content-type":"text/html; charset=utf-8"})
       res.end(template.replace("/*APP_CSS*/",css).replace("/*APP_JS*/", `const WORKSPACE_TOKEN=${JSON.stringify(token)};\n`+js)); return
     }
-    if (path === "/api/hello" && req.method === "GET") return json(200, {plugin:"magpie-xiaoyiwork-unified",version:"1.0.0"})
+    if (path === "/api/hello" && req.method === "GET") return json(200, {plugin:"magpie-xiaoyiwork-unified",version:await packageVersion()})
     if (!equal(req.headers["x-xiaoyi-token"],token)) return json(403, {error:"工作台会话需要刷新"})
     try {
       if (path === "/api/state" && req.method === "GET") return json(200, await manager.state())
@@ -61,10 +82,24 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
       json(Number(e.status) || 400, {error: messages.includes(e.message) ? e.message : "操作未完成，请检查登录状态、输入内容或连接后重试"})
     }
   })
-  await new Promise((resolve,reject) => { server.once("error",reject); server.listen(port,host,resolve) })
-  actualPort=server.address().port
+  let reused = false
+  try {
+    await new Promise((resolve,reject) => { server.once("error",reject); server.listen(port,host,resolve) })
+  } catch (error) {
+    try { server.close() } catch {}
+    // magpie 会起多个插件宿主；只有一个能绑端口。若占用者就是我们的工作台，
+    // 直接复用（页面照常可用），不把它当成故障。
+    if (error?.code !== "EADDRINUSE" || !port || !(await oursOn(port))) throw error
+    reused = true
+  }
+  if (reused) {
+    const handle = { port, address:`http://${host}:${port}`, reused: true, close: async () => {} }
+    servers.set(port,handle)
+    return handle
+  }
+  actualPort=server.address()?.port ?? port
   server.unref()
-  const handle = { port: actualPort, address:`http://${host}:${actualPort}`, close: async () => { manager.close(); servers.delete(actualPort); server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)) } }
+  const handle = { port: actualPort, address:`http://${host}:${actualPort}`, reused: false, close: async () => { manager.close(); servers.delete(actualPort); server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)) } }
   servers.set(actualPort,handle)
   server.on("error",()=>{})
   return handle
