@@ -1,6 +1,6 @@
 {
   "name": "magpie-xiaoyiwork-unified",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "小艺Work 一体化插件：华为账号登录、本机导入、多账号工作台、模型对话、活动权益、积分流水与每日状态检查。",
   "type": "module",
   "main": "./index.mjs",
@@ -22,7 +22,6 @@
     "name": "小艺Work",
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232865e8'/%3E%3Cpath d='M17 18l15 15 15-15M17 46l15-15 15 15' fill='none' stroke='white' stroke-width='7' stroke-linecap='round'/%3E%3C/svg%3E",
     "providers": { "xiaoyiwork": { "id": "xiaoyiwork", "name": "小艺Work", "website": "https://xiaoyi.huawei.com" } },
-    "maxConcurrency": 4,
-    "page": { "title": "小艺Work 工作台", "file": "page/index.html", "icon": "icon.svg", "service": { "port": 17356, "option": "panelPort" } }
+    "maxConcurrency": 4
   }
 }

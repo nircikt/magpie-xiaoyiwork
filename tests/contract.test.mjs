@@ -65,19 +65,13 @@ test("工具：status / benefits / daily_check 都有 schema 与 execute，描�
   assert.match(hooks.tool.daily_check.description, /inactive/)
 })
 
-test("插件清单：工作台页面、服务端口与 provider 声明齐全", async () => {
+test("插件清单：不注册侧边栏页面；provider 与工作台端口由插件自己管理", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-xiaoyiwork-unified")
   assert.equal(pkg.magpie.name, "小艺Work")
-  assert.equal(pkg.magpie.page.file, "page/index.html")
-  assert.equal(pkg.magpie.page.service.port, 17356)
-  assert.equal(pkg.magpie.page.service.option, "panelPort")
+  assert.equal("page" in pkg.magpie, false, "不再声明 magpie.page（侧边栏不出现工作台入口）")
   assert.equal(pkg.magpie.providers.xiaoyiwork.id, PROVIDER)
-  const page = readFileSync(new URL("../page/index.html", import.meta.url), "utf8")
-  assert.match(page, /_magpie\/bridge\.js/)
-  assert.match(page, /magpie\.options\.get\(\)/)
-  assert.match(page, /magpie\.service/)
-  for (const file of ["app.html", "app.js", "style.css", "icon.svg"]) {
+  for (const file of ["app.html", "app.js", "style.css", "icon.svg", "index.html"]) {
     assert.ok(readFileSync(new URL(`../page/${file}`, import.meta.url), "utf8").length > 20, `${file} 不能是空文件`)
   }
 })
