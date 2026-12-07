@@ -1,6 +1,6 @@
 {
   "name": "magpie-xiaoyiwork-unified",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "小艺Work 一体化插件：华为账号登录、本机导入、多账号工作台、模型对话、活动权益、积分流水与每日状态检查。",
   "type": "module",
   "main": "./index.mjs",

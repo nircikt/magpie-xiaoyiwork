@@ -121,7 +121,7 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
       flow = await (mode === "qr" ? qrLogin : login)({ signal: controller.signal })
     } catch (e) { activeLogin = null; controller.abort(); throw e }
     const job = { id, status: "waiting", method: flow.method, url: flow.url, flow, controller, instructions: flow.instructions }
-    job.timer = setTimeout(() => { controller.abort(); job.status = "expired"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }, 5 * 60_000)
+    job.timer = setTimeout(() => { controller.abort(); job.status = "expired"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }, 10 * 60_000)
     job.timer.unref?.()
     jobs.set(id, job)
     while (jobs.size > 20) { const key = [...jobs.keys()].find(k => k !== activeLogin); if(!key) break; jobs.delete(key) }

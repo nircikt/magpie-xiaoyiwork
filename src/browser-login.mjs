@@ -25,7 +25,7 @@ export const REDIRECT_URI = `http://127.0.0.1:${CALLBACK_PORT}${CALLBACK_PATH}`
 export const SCOPE =
   "openid profile https://www.huawei.com/auth/drive https://www.huawei.com/auth/drive.xiaoyiwork"
 
-export const LOGIN_TIMEOUT_MS = 5 * 60_000
+export const LOGIN_TIMEOUT_MS = 10 * 60_000
 
 const PKCE_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 const PKCE_LENGTH = 43
@@ -344,7 +344,7 @@ export async function startCallbackServer({
   if (!settled) {
     timer = setTimeout(() => {
       settleReject(
-        upstreamError("等待浏览器登录回调超时（5 分钟），请重新点「浏览器登录」", 504, {
+        upstreamError("等待浏览器登录回调超时（10 分钟），请重新点登录", 504, {
           code: CODES.upstreamTimeout,
         }),
       )

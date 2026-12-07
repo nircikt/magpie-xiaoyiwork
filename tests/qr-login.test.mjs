@@ -31,7 +31,8 @@ test("扫码登录：替换为扫码引导文案，URL / method / callback 原�
   assert.equal(flow.instructions, QR_INSTRUCTIONS)
   assert.match(flow.instructions, /扫一扫/)
   assert.match(flow.instructions, /左侧/)
-  assert.doesNotMatch(flow.instructions, /点「扫码登录」/, "授权页本来就显示二维码，不能再让用户找按钮")
+  assert.doesNotMatch(flow.instructions, /点「扫码登录」/, "授权页本来就显示二维码，不能再让用户找按钮");
+  assert.match(flow.instructions, /华为云 App 的扫一扫进的是华为云控制台/, "必须点明华为云 App 扫的不是这个码")
   assert.equal(flow.method, "auto")
   assert.match(flow.url, /oauth-login\.cloud\.huawei\.com/)
   assert.deepEqual(await flow.callback(), { type: "success", access: "bc", uid: "u", metadata: { deviceId: "d" } })

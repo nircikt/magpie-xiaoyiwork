@@ -676,7 +676,7 @@ test("beginBrowserLogin：端口被占 → method code，贴回的回调链接�
 
 test("beginBrowserLogin：回调等待失败（超时 / abort）→ {type:failed,error} 而不是抛栈", async () => {
   const codePromise = Promise.reject(
-    upstreamError("等待浏览器登录回调超时（5 分钟），请重新点「从浏览器登录」", 504, {
+    upstreamError("等待浏览器登录回调超时（10 分钟），请重新点登录", 504, {
       code: CODES.upstreamTimeout,
     }),
   )
@@ -691,7 +691,7 @@ test("beginBrowserLogin：回调等待失败（超时 / abort）→ {type:failed
   assert.match(result.error, /超时/)
 })
 
-test("beginBrowserLogin：取消 callback 的 signal → 关闭监听并返回 failed（不用等 5 分钟）", async () => {
+test("beginBrowserLogin：取消 callback 的 signal → 关闭监听并返回 failed（不用等满超时）", async () => {
   let rejectCode = () => {}
   const codePromise = new Promise((_resolve, reject) => {
     rejectCode = reject

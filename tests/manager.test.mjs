@@ -69,7 +69,7 @@ test("publicAccount：长数字打码、有效期状态与续期能力", () => {
 
 test("parseAccountImport：接受常见字段名并归一", () => {
   const parsed = parseAccountImport(
-    JSON.stringify({ businessCredential: "bc", uid: UID, deviceId: "dev", validTimeSec: Math.floor((NOW + 3600_000) / 1000), refreshToken: "rt" }),
+    JSON.stringify({ businessCredential: "bc", uid: UID, deviceId: "dev", validTimeSec: Math.floor((Date.now() + 3600_000) / 1000), refreshToken: "rt" }),
   )
   assert.equal(parsed.type, "oauth")
   assert.equal(parsed.access, "bc")

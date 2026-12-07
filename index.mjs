@@ -243,8 +243,8 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
 
         {
           type: "oauth",
-          label: "华为云扫码登录",
-          labels: { en: "Sign in with Huawei Cloud QR" },
+          label: "扫码登录（华为账号）",
+          labels: { en: "Scan with a phone" },
           async authorize(_inputs, opts = {}) {
             try {
               return await beginQrLogin({ signal: opts?.signal })

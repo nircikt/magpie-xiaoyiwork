@@ -157,7 +157,7 @@ test("config 路径：limit / reasoning / variants 与静态模型表同源", as
   assert.equal(models["MiniMax_M3.1_Flash"].reasoning, true)
 })
 
-test("auth.methods：三条 —— 浏览器登录、华为云扫码登录（oauth）+ 从本机导入（api keyless）", async () => {
+test("auth.methods：三条 —— 浏览器登录、扫码登录（oauth）+ 从本机导入（api keyless）", async () => {
   const hooks = await hooksOf()
   const methods = hooks.auth.methods
 
@@ -175,8 +175,8 @@ test("auth.methods：三条 —— 浏览器登录、华为云扫码登录（oau
 
   const qr = methods[1]
   assert.equal(qr.type, "oauth")
-  assert.equal(qr.label, "华为云扫码登录")
-  assert.equal(qr.labels.en, "Sign in with Huawei Cloud QR")
+  assert.equal(qr.label, "扫码登录（华为账号）")
+  assert.equal(qr.labels.en, "Scan with a phone")
   assert.equal(typeof qr.authorize, "function")
 
   const local = methods[2]
