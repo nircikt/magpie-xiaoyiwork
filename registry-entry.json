@@ -1,0 +1,8 @@
+{
+  "name": "小艺Work",
+  "package": "magpie-xiaoyiwork-unified",
+  "description": "华为账号登录、本机账号导入、多账号工作台、模型对话、活动权益、积分流水和每日状态检查。",
+  "kind": "provider",
+  "source": "github:nircikt/magpie-xiaoyiwork",
+  "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232865e8'/%3E%3Cpath d='M17 18l15 15 15-15M17 46l15-15 15 15' fill='none' stroke='white' stroke-width='7' stroke-linecap='round'/%3E%3C/svg%3E"
+}

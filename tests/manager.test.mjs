@@ -1,0 +1,264 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import {
+  createManager,
+  parseAccountImport,
+  publicAccount,
+  authFilePath,
+} from "../src/manager.mjs"
+
+const NOW = Date.parse("2026-12-07T12:00:00+08:00")
+const UID = "2008123456785621"
+
+function account(overrides = {}) {
+  return {
+    type: "oauth",
+    access: "bc-1",
+    refresh: "rt-1",
+    expires: NOW + 86400_000,
+    accountId: "小艺Work 2008123456785621",
+    uid: UID,
+    metadata: { deviceId: "dev-1", credentialCreatedAt: NOW - 1000 },
+    ...overrides,
+  }
+}
+
+function setup({ list = [account()], billing, ledger, benefits, renew, login, localImport } = {}) {
+  const saved = [...list]
+  const calls = { set: [], billing: 0, ledger: 0, benefits: 0, renew: 0 }
+  const client = {
+    auth: {
+      async set({ path, body }) {
+        calls.set.push({ id: path.id, body })
+        const at = saved.findIndex((a) => String(a.uid) === String(body.uid))
+        if (at >= 0) saved[at] = body
+        else saved.push(body)
+      },
+    },
+  }
+  const manager = createManager({
+    client,
+    accounts: async () => saved.map((auth, i) => ({ key: auth.__key || (i === 0 ? "xiaoyiwork" : `xiaoyiwork#${auth.uid}`), auth })),
+    billing: async () => (calls.billing++, billing ? billing() : { points: 200, membershipName: "小艺体验版" }),
+    ledger: async () => (calls.ledger++, ledger ? ledger() : [{ change: 200, createTime: "2026-12-01 00:00", bizTitle: "体验版会员新增", bizDescription: "有效期至：2026/12/31" }]),
+    benefits: async () => (calls.benefits++, benefits ? benefits() : [{ id: "p1", name: "首月权益包", detail: "剩余积分：1000", remaining: 1000, expires: "2026-12-16T15:59:00.000Z", status: "available" }]),
+    renew: async (auth) => (calls.renew++, renew ? renew(auth) : { access: "bc-2", refresh: "rt-2", expires: NOW + 7 * 86400_000 }),
+    login: login || (async () => ({ method: "code", url: "https://oauth.example/authorize?state=s1", instructions: "登录后粘贴回调链接" })),
+    localImport: localImport || (async () => account({ access: "bc-local" })),
+    now: () => NOW,
+  })
+  return { manager, saved, calls }
+}
+
+test("publicAccount：长数字打码、有效期状态与续期能力", () => {
+  const out = publicAccount({ id: "abc", auth: account() })
+  assert.equal(out.id, "abc")
+  assert.match(out.name, /200\*{4}5621/)
+  assert.equal(out.status, "valid")
+  assert.equal(out.renewable, true)
+  assert.equal(out.expires, new Date(NOW + 86400_000).toISOString())
+
+  const expired = publicAccount({ id: "x", auth: account({ expires: NOW - 1 }) })
+  assert.equal(expired.status, "expired")
+  assert.equal(publicAccount({ id: "y", auth: account({ refresh: "" }) }).renewable, false)
+  assert.equal(publicAccount({ id: "z", auth: account({ expires: undefined }) }).expires, null)
+  assert.equal(JSON.stringify(out).includes("bc-1"), false, "公开账号不改出凭据")
+})
+
+test("parseAccountImport：接受常见字段名并归一", () => {
+  const parsed = parseAccountImport(
+    JSON.stringify({ businessCredential: "bc", uid: UID, deviceId: "dev", validTimeSec: Math.floor((NOW + 3600_000) / 1000), refreshToken: "rt" }),
+  )
+  assert.equal(parsed.type, "oauth")
+  assert.equal(parsed.access, "bc")
+  assert.equal(parsed.refresh, "rt")
+  assert.equal(parsed.metadata.deviceId, "dev")
+  assert.ok(parsed.expires > NOW)
+})
+
+test("parseAccountImport：缺字段 / 已过期 / 非对象都拒绝并说明要什么", () => {
+  assert.throws(() => parseAccountImport("{}"), /access、uid、deviceId、expires/)
+  assert.throws(() => parseAccountImport([{}]), /单个账号 JSON/)
+  assert.throws(
+    () => parseAccountImport({ access: "bc", uid: UID, deviceId: "dev", expires: NOW - 1 }),
+    /有效的 access、uid、deviceId、expires/,
+  )
+  assert.throws(() => parseAccountImport("{not json"), SyntaxError)
+})
+
+test("authFilePath：优先 MAGPIE_CONFIG_DIR，其次 XDG，最后 ~/.config/magpie", () => {
+  const before = { cfg: process.env.MAGPIE_CONFIG_DIR, xdg: process.env.XDG_CONFIG_HOME }
+  try {
+    process.env.MAGPIE_CONFIG_DIR = "C:\\tmp\\magpie"
+    assert.match(authFilePath(), /magpie[\\/]plugin-auth\.json$/)
+    delete process.env.MAGPIE_CONFIG_DIR
+    process.env.XDG_CONFIG_HOME = "/tmp/xdg"
+    assert.match(authFilePath(), /xdg[\\/]magpie[\\/]plugin-auth\.json$/)
+  } finally {
+    if (before.cfg === undefined) delete process.env.MAGPIE_CONFIG_DIR
+    else process.env.MAGPIE_CONFIG_DIR = before.cfg
+    if (before.xdg === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = before.xdg
+  }
+})
+
+test("state：只暴露账号摘要、模型表与签到状态，不含凭据", async () => {
+  const { manager } = setup()
+  const state = await manager.state()
+  assert.equal(state.accounts.length, 1)
+  assert.equal(state.models.length, 8)
+  assert.equal(state.checkin.outcome, "inactive")
+  const text = JSON.stringify(state)
+  for (const secret of ["bc-1", "rt-1", "dev-1"]) assert.equal(text.includes(secret), false, `state 不许带 ${secret}`)
+})
+
+test("details：合并积分、流水与活动权益，并在 60 秒内复用缓存", async () => {
+  const { manager, calls } = setup()
+  const id = (await manager.state()).accounts[0].id
+  const one = await manager.details(id)
+  const two = await manager.details(id)
+  assert.equal(one, two, "缓存命中返回同一对象")
+  assert.equal(calls.billing, 1)
+  assert.equal(calls.ledger, 1)
+  assert.equal(calls.benefits, 1)
+  assert.equal(one.benefits.length, 1)
+  assert.deepEqual(one.warnings, [])
+  assert.ok(one.usage.windows.length >= 1)
+})
+
+test("details：凭据变化后不再复用旧缓存", async () => {
+  const { manager, saved } = setup()
+  const id = (await manager.state()).accounts[0].id
+  await manager.details(id)
+  saved[0] = account({ access: "bc-rotated" })
+  await manager.details(id)
+  assert.equal((await manager.details(id)).account.id, id)
+})
+
+test("details：部分接口失败只降级，明确写出哪一项没拿到", async () => {
+  const { manager } = setup({
+    billing: () => {
+      throw new Error("网络超时")
+    },
+  })
+  const id = (await manager.state()).accounts[0].id
+  const out = await manager.details(id)
+  assert.equal(out.usage, null)
+  assert.equal(out.benefits.length, 1)
+  assert.match(out.warnings.join(), /会员积分查询失败/)
+})
+
+test("details：不存在的账号给出可行动提示", async () => {
+  const { manager } = setup()
+  await assert.rejects(() => manager.details("nope"), /仍然存在/)
+})
+
+test("check：强制刷新并写入操作记录", async () => {
+  const { manager, calls } = setup()
+  const id = (await manager.state()).accounts[0].id
+  await manager.details(id)
+  const out = await manager.check(id)
+  assert.equal(calls.billing, 2, "check 必须强制刷新")
+  assert.equal(out.checkin.outcome, "inactive")
+  const state = await manager.state()
+  assert.equal(state.history[0].action, "daily-check")
+  assert.equal(state.history[0].outcome, "checked")
+})
+
+test("importLocal：读取本机登录态后交给 client.auth.set，并刷新账号列表", async () => {
+  const { manager, calls } = setup({ list: [], localImport: async () => account({ access: "bc-local" }) })
+  const saved = await manager.importLocal()
+  assert.match(saved.name, /200\*{4}5621/)
+  assert.equal(calls.set.length, 1)
+  assert.equal(calls.set[0].id, "xiaoyiwork")
+  assert.equal(calls.set[0].body.access, "bc-local")
+  assert.equal((await manager.state()).accounts.length, 1)
+})
+
+test("importJson：第二个账号用带后缀的键，同一 uid 更新原条目", async () => {
+  const { manager, calls } = setup({ list: [account()] })
+  const other = account({ access: "bc-other", uid: "2008000000000002", accountId: "小艺二号" })
+  await manager.importJson(JSON.stringify(other))
+  assert.match(calls.set[0].id, /^xiaoyiwork#/)
+
+  await manager.importJson(JSON.stringify(account({ access: "bc-updated" })))
+  assert.equal(calls.set[1].id, "xiaoyiwork", "同 uid 覆盖原条目")
+  assert.equal((await manager.state()).accounts.length, 2)
+})
+
+test("save：环境没有 client.auth.set 时明确提示从 Magpie 打开", async () => {
+  const manager = createManager({ accounts: async () => [], localImport: async () => account(), now: () => NOW })
+  await assert.rejects(() => manager.importLocal(), /未连接 Magpie/)
+})
+
+test("save：登录结果不完整时不写入账号", async () => {
+  const { manager, calls } = setup({ list: [], localImport: async () => ({ type: "failed", error: "授权被取消" }) })
+  await assert.rejects(() => manager.importLocal(), /授权被取消/)
+  assert.equal(calls.set.length, 0)
+})
+
+test("refresh：续期结果写回账号并保留 uid", async () => {
+  const { manager, calls, saved } = setup()
+  const id = (await manager.state()).accounts[0].id
+  await manager.refresh(id)
+  assert.equal(calls.renew, 1)
+  assert.equal(calls.set.length, 1)
+  assert.equal(calls.set[0].body.access, "bc-2")
+  assert.equal(calls.set[0].body.uid, UID)
+  assert.equal(saved[0].access, "bc-2")
+})
+
+test("refresh：续期期间账号已被替换 → 不覆盖新状态", async () => {
+  const { manager, saved } = setup({
+    renew: async () => {
+      saved[0] = account({ access: "bc-changed" })
+      return { access: "bc-2", expires: NOW + 1000 }
+    },
+  })
+  const id = (await manager.state()).accounts[0].id
+  await assert.rejects(() => manager.refresh(id), /已更新/)
+  assert.equal(saved[0].access, "bc-changed")
+})
+
+test("浏览器登录：code 流程回调后保存；重复回调被拒绝", async () => {
+  const { manager, calls } = setup({ list: [], login: async () => ({ method: "code", url: "https://oauth.example/authorize?state=s1", instructions: "粘贴回调", async callback(value) { return value } }) })
+  const job = await manager.startLogin()
+  assert.equal(job.method, "code")
+  assert.match(job.url, /oauth\.example/)
+  const done = await manager.callback(job.id, account({ access: "bc-browser" }))
+  assert.equal(done.status, "done")
+  assert.equal(calls.set[0].body.access, "bc-browser")
+  await assert.rejects(() => manager.callback(job.id, account()), /已经结束/)
+})
+
+test("浏览器登录：同一时间只允许一个流程；取消后可以重新发起", async () => {
+  const { manager } = setup({ list: [] })
+  const job = await manager.startLogin()
+  await assert.rejects(() => manager.startLogin(), /已有登录流程/)
+  assert.equal(manager.cancelLogin(job.id).status, "cancelled")
+  const again = await manager.startLogin()
+  assert.equal(again.status, "waiting")
+  manager.close()
+})
+
+test("浏览器登录：auto 流程失败时状态为 failed 且不保存", async () => {
+  const { manager, calls } = setup({
+    list: [],
+    login: async () => ({
+      method: "auto",
+      url: "https://oauth.example/a",
+      instructions: "等待浏览器回调",
+      async callback() {
+        throw new Error("等待回调超时")
+      },
+    }),
+  })
+  const job = await manager.startLogin()
+  await new Promise((r) => setTimeout(r, 20))
+  const state = await manager.state()
+  assert.equal(state.jobs.find((j) => j.id === job.id).status, "failed")
+  assert.equal(calls.set.length, 0)
+  assert.equal(state.jobs.find((j) => j.id === job.id).url, undefined, "失败后不再暴露授权链接")
+  manager.close()
+})

@@ -1,0 +1,141 @@
+import { readFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { createHash, randomUUID } from "node:crypto"
+import { beginBrowserLogin } from "./browser-login.mjs"
+import { importFromClient, refreshAccount } from "./auth.mjs"
+import { fetchBilling, fetchPointLedger } from "./desktop-api.mjs"
+import { fetchBenefits, dailyCheckin } from "./benefits.mjs"
+import { credentialOf, uidOf, deviceIdOf } from "./identity.mjs"
+import { buildUsage } from "./usage.mjs"
+import { providerModelTable } from "./models.mjs"
+
+const digest = text => createHash("sha256").update(text).digest("hex").slice(0, 16)
+export function authFilePath() { return join(process.env.MAGPIE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie"), "plugin-auth.json") }
+export async function readAccounts(file = authFilePath()) {
+  let all
+  try { all = JSON.parse(await readFile(file, "utf8")) } catch (e) { if (e.code === "ENOENT") return []; throw new Error("账号库读取失败，请检查 Magpie 的数据目录") }
+  if (!all || typeof all !== "object" || Array.isArray(all)) throw new Error("Magpie 账号库格式需要检查")
+  return Object.entries(all).filter(([k,v]) => (k === "xiaoyiwork" || k.startsWith("xiaoyiwork#")) && v && typeof v === "object").map(([key,auth]) => ({ key, auth, id: digest(key) }))
+}
+function safeName(auth) {
+  const name = String(auth.accountId || "小艺Work 账号")
+  return name.replace(/\d{7,}/g, n => `${n.slice(0,3)}****${n.slice(-4)}`).slice(0,80)
+}
+export function publicAccount(entry) {
+  const expires = Number(entry.auth.expires)
+  return { id: entry.id, name: safeName(entry.auth), expires: Number.isFinite(expires) && expires > 0 ? new Date(expires).toISOString() : null, status: expires > Date.now() ? "valid" : "expired", renewable: Boolean(entry.auth.refresh) }
+}
+export function parseAccountImport(input) {
+  const value = typeof input === "string" ? JSON.parse(input) : input
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请导入单个账号 JSON 对象")
+  const access = String(value.access || value.businessCredential || value.credential || value.key || "").trim()
+  const uid = String(value.uid || "").trim()
+  const deviceId = String(value.metadata?.deviceId || value.deviceId || "").trim()
+  const expires = Number(value.expires || (Number(value.validTimeSec || value.validTime) * 1000))
+  if (!access || !uid || !deviceId || !Number.isFinite(expires) || expires <= Date.now()) throw new Error("账号 JSON 需要有效的 access、uid、deviceId、expires（毫秒时间戳）")
+  return { type: "oauth", access, uid, refresh: String(value.refresh || value.refreshToken || ""), expires, accountId: safeName(value), metadata: { deviceId, credentialCreatedAt: Number(value.metadata?.credentialCreatedAt || value.createdAt) || Date.now() } }
+}
+export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, now = () => Date.now() } = {}) {
+  const cache = new Map(), pending = new Map(), jobs = new Map(), history = []
+  let activeLogin = null
+  const record = row => { history.unshift({ at: new Date(now()).toISOString(), ...row }); history.splice(100) }
+  async function find(id) {
+    const list = await accounts()
+    const found = list.find(e => e.id === id)
+    if (!found) throw new Error("请选择仍然存在的小艺Work 账号")
+    return found
+  }
+  async function save(raw, existing) {
+    if (raw?.type === "failed" || !raw?.access || !raw?.uid || !raw?.metadata?.deviceId) throw new Error(raw?.error || "登录信息尚未完整，请重新登录")
+    if (typeof client?.auth?.set !== "function") throw new Error("此环境未连接 Magpie 的账号保存接口，请从 Magpie 打开插件")
+    const list = await accounts()
+    const same = list.find(e => String(e.auth.uid) === String(raw.uid))
+    const key = existing?.key || same?.key || (!list.length ? "xiaoyiwork" : `xiaoyiwork#${digest(String(raw.uid))}`)
+    const body = { ...(existing?.auth || same?.auth || {}), ...raw, type: "oauth" }
+    delete body.error
+    const result = await client.auth.set({ path: { id: key }, body })
+    if (result?.error) throw new Error("账号保存失败，请在 Magpie 重新登录")
+    cache.delete(digest(key))
+    record({ action: "login", account: safeName(body), outcome: "saved" })
+    return publicAccount({ id: digest(key), auth: body })
+  }
+  async function state() {
+    const list = await accounts()
+    return { version: "1.0.0", accounts: list.map(publicAccount), models: Object.values(providerModelTable()), checkin: dailyCheckin(), history: history.slice(), jobs: [...jobs.values()].map(({flow, controller, timer, running, ...j}) => j) }
+  }
+  async function details(id, { refresh = false, signal } = {}) {
+    const entry = await find(id), owner = digest(credentialOf(entry.auth) || "")
+    const hit = cache.get(id)
+    if (!refresh && hit && hit.owner === owner && now() - hit.at < 60_000) return hit.value
+    if (pending.has(id)) return pending.get(id)
+    const work = (async () => {
+      const creds = { credential: credentialOf(entry.auth, "access"), uid: uidOf(entry.auth), deviceId: deviceIdOf(entry.auth), signal }
+      const settled = await Promise.allSettled([billing(creds), ledger(creds), benefits(entry.auth, { signal })])
+      const ok = i => settled[i].status === "fulfilled"
+      const warnings = []
+      if (!ok(0)) warnings.push("会员积分查询失败，请检查登录状态或稍后重试")
+      if (!ok(1)) warnings.push("积分流水暂未读取到")
+      if (!ok(2)) warnings.push("活动权益查询失败，当前状态未知")
+      const value = { account: publicAccount(entry), usage: ok(0) ? buildUsage(settled[0].value, { accountId: safeName(entry.auth), ledger: ok(1) ? settled[1].value : [] }) : null, ledger: ok(1) ? settled[1].value : [], benefits: ok(2) ? settled[2].value : null, checkin: dailyCheckin(), warnings, checkedAt: new Date(now()).toISOString() }
+      if (settled.some(s => s.status === "fulfilled")) cache.set(id, { at: now(), owner, value })
+      return value
+    })().finally(() => pending.delete(id))
+    pending.set(id, work)
+    return work
+  }
+  async function check(id, options = {}) {
+    const value = await details(id, { ...options, refresh: true })
+    record({ action: "daily-check", account: value.account.name, outcome: value.warnings.length ? "partial" : "checked", message: value.checkin.message })
+    return value
+  }
+  async function importLocal(signal) { return save(await localImport({ signal })) }
+  async function importJson(input) { return save(parseAccountImport(input)) }
+  async function refresh(id) {
+    const entry = await find(id)
+    const next = await renew(entry.auth)
+    if (!next?.access) throw new Error("尚未取得续期凭据，请重新登录")
+    const live = await find(id)
+    if (live.auth.access !== entry.auth.access) throw new Error("账号状态已更新，请刷新工作台后重试")
+    return save({ ...entry.auth, ...next, uid: entry.auth.uid }, entry)
+  }
+  async function finish(job, value) {
+    if (job.running) throw new Error("登录正在完成，请稍候")
+    job.running = true
+    try {
+      const result = await job.flow.callback(value, { signal: job.controller.signal })
+      if (job.controller.signal.aborted) throw new Error("登录已取消或已过期")
+      await save(result)
+      job.status = "done"; record({ action: "browser-login", outcome: "done" })
+    } catch { job.status = "failed"; job.error = "登录未完成，请重新发起华为登录" }
+    finally { job.running = false; clearTimeout(job.timer); if (activeLogin === job.id) activeLogin = null; delete job.flow; delete job.url }
+    return { id: job.id, status: job.status, error: job.error }
+  }
+  async function startLogin() {
+    if (activeLogin) throw new Error("已有登录流程等待完成，请完成或取消后再试")
+    const id = randomUUID(), controller = new AbortController()
+    activeLogin = id
+    let flow
+    try { flow = await login({ signal: controller.signal }) } catch (e) { activeLogin = null; controller.abort(); throw e }
+    const job = { id, status: "waiting", method: flow.method, url: flow.url, flow, controller, instructions: flow.instructions }
+    job.timer = setTimeout(() => { controller.abort(); job.status = "expired"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }, 5 * 60_000)
+    job.timer.unref?.()
+    jobs.set(id, job)
+    while (jobs.size > 20) { const key = [...jobs.keys()].find(k => k !== activeLogin); if(!key) break; jobs.delete(key) }
+    if (flow.method === "auto") void finish(job)
+    return { id, status: job.status, method: flow.method, url: flow.url, instructions: flow.instructions }
+  }
+  async function callback(id, value) {
+    const job = jobs.get(id)
+    if (!job || job.status !== "waiting" || !job.flow) throw new Error("登录流程已经结束，请重新发起")
+    if (job.method !== "code") throw new Error("该登录流程由浏览器自动回调，请稍候")
+    return finish(job, value)
+  }
+  function cancelLogin(id) {
+    const job = jobs.get(id)
+    if (job?.status === "waiting") { job.controller.abort(); clearTimeout(job.timer); job.status = "cancelled"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }
+    return { status: job?.status || "missing" }
+  }
+  function close() { for(const job of jobs.values()) { clearTimeout(job.timer); job.controller.abort() } activeLogin = null }
+  return { state, details, check, importLocal, importJson, refresh, startLogin, callback, cancelLogin, close }
+}
