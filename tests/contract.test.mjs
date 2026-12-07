@@ -157,12 +157,12 @@ test("config 路径：limit / reasoning / variants 与静态模型表同源", as
   assert.equal(models["MiniMax_M3.1_Flash"].reasoning, true)
 })
 
-test("auth.methods：恰好两条 —— 浏览器登录（oauth）+ 从本机导入（api keyless）", async () => {
+test("auth.methods：三条 —— 浏览器登录、华为云扫码登录（oauth）+ 从本机导入（api keyless）", async () => {
   const hooks = await hooksOf()
   const methods = hooks.auth.methods
 
   assert.ok(Array.isArray(methods), "auth.methods 必须是静态数组（宿主直接 .map()）")
-  assert.equal(methods.length, 2, "只保留两条登录方式")
+  assert.equal(methods.length, 3, "三条登录方式")
   assert.equal(hooks.auth.refreshLead, 24 * 3600_000)
   assert.equal(hooks.auth.keepAlive, true)
 
@@ -173,7 +173,13 @@ test("auth.methods：恰好两条 —— 浏览器登录（oauth）+ 从本机�
   assert.equal("placeholder" in browser, false, "oauth 上的 placeholder 宿主会丢掉（等于白写）")
   assert.equal(typeof browser.authorize, "function")
 
-  const local = methods[1]
+  const qr = methods[1]
+  assert.equal(qr.type, "oauth")
+  assert.equal(qr.label, "华为云扫码登录")
+  assert.equal(qr.labels.en, "Sign in with Huawei Cloud QR")
+  assert.equal(typeof qr.authorize, "function")
+
+  const local = methods[2]
   assert.equal(local.type, "api")
   assert.equal(local.keyless, true)
   assert.equal(local.label, "从本机导入")

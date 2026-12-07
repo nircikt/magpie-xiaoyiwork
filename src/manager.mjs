@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { beginBrowserLogin } from "./browser-login.mjs"
+import { beginQrLogin } from "./qr-login.mjs"
 import { importFromClient, refreshAccount } from "./auth.mjs"
 import { fetchBilling, fetchPointLedger } from "./desktop-api.mjs"
 import { fetchBenefits, dailyCheckin } from "./benefits.mjs"
@@ -36,7 +37,7 @@ export function parseAccountImport(input) {
   if (!access || !uid || !deviceId || !Number.isFinite(expires) || expires <= Date.now()) throw new Error("账号 JSON 需要有效的 access、uid、deviceId、expires（毫秒时间戳）")
   return { type: "oauth", access, uid, refresh: String(value.refresh || value.refreshToken || ""), expires, accountId: safeName(value), metadata: { deviceId, credentialCreatedAt: Number(value.metadata?.credentialCreatedAt || value.createdAt) || Date.now() } }
 }
-export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, now = () => Date.now() } = {}) {
+export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, now = () => Date.now() } = {}) {
   const cache = new Map(), pending = new Map(), jobs = new Map(), history = []
   let activeLogin = null
   const record = row => { history.unshift({ at: new Date(now()).toISOString(), ...row }); history.splice(100) }
@@ -111,12 +112,14 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     finally { job.running = false; clearTimeout(job.timer); if (activeLogin === job.id) activeLogin = null; delete job.flow; delete job.url }
     return { id: job.id, status: job.status, error: job.error }
   }
-  async function startLogin() {
+  async function startLogin(mode = "browser") {
     if (activeLogin) throw new Error("已有登录流程等待完成，请完成或取消后再试")
     const id = randomUUID(), controller = new AbortController()
     activeLogin = id
     let flow
-    try { flow = await login({ signal: controller.signal }) } catch (e) { activeLogin = null; controller.abort(); throw e }
+    try {
+      flow = await (mode === "qr" ? qrLogin : login)({ signal: controller.signal })
+    } catch (e) { activeLogin = null; controller.abort(); throw e }
     const job = { id, status: "waiting", method: flow.method, url: flow.url, flow, controller, instructions: flow.instructions }
     job.timer = setTimeout(() => { controller.abort(); job.status = "expired"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }, 5 * 60_000)
     job.timer.unref?.()

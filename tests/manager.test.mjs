@@ -24,7 +24,7 @@ function account(overrides = {}) {
   }
 }
 
-function setup({ list = [account()], billing, ledger, benefits, renew, login, localImport } = {}) {
+function setup({ list = [account()], billing, ledger, benefits, renew, login, qrLogin, localImport } = {}) {
   const saved = [...list]
   const calls = { set: [], billing: 0, ledger: 0, benefits: 0, renew: 0 }
   const client = {
@@ -45,6 +45,7 @@ function setup({ list = [account()], billing, ledger, benefits, renew, login, lo
     benefits: async () => (calls.benefits++, benefits ? benefits() : [{ id: "p1", name: "首月权益包", detail: "剩余积分：1000", remaining: 1000, expires: "2026-12-16T15:59:00.000Z", status: "available" }]),
     renew: async (auth) => (calls.renew++, renew ? renew(auth) : { access: "bc-2", refresh: "rt-2", expires: NOW + 7 * 86400_000 }),
     login: login || (async () => ({ method: "code", url: "https://oauth.example/authorize?state=s1", instructions: "登录后粘贴回调链接" })),
+    qrLogin: qrLogin || (async () => ({ method: "code", url: "https://oauth.example/authorize?state=qr", instructions: "扫码引导", async callback(value) { return value } })),
     localImport: localImport || (async () => account({ access: "bc-local" })),
     now: () => NOW,
   })
@@ -239,6 +240,44 @@ test("浏览器登录：同一时间只允许一个流程；取消后可以重�
   assert.equal(manager.cancelLogin(job.id).status, "cancelled")
   const again = await manager.startLogin()
   assert.equal(again.status, "waiting")
+  manager.close()
+})
+
+test("华为云扫码登录：mode=qr 走扫码流程，带扫码引导文案", async () => {
+  const qrFlows = []
+  const { manager } = setup({
+    list: [],
+    qrLogin: async (opts) => {
+      qrFlows.push(opts)
+      return {
+        method: "code",
+        url: "https://oauth-login.cloud.huawei.com/oauth2/v3/authorize?state=qr1",
+        instructions: "扫码引导文案",
+        async callback(value) {
+          return { access: "bc-qr", uid: UID, metadata: { deviceId: "dev-1" } }
+        },
+      }
+    },
+  })
+  const job = await manager.startLogin("qr")
+  assert.equal(qrFlows.length, 1)
+  assert.equal(job.instructions, "扫码引导文案")
+  const done = await manager.callback(job.id, "the-code")
+  assert.equal(done.status, "done")
+  manager.close()
+})
+
+test("华为云扫码登录：mode=browser 仍走普通浏览器流程", async () => {
+  const browserFlows = []
+  const { manager } = setup({
+    list: [],
+    login: async () => {
+      browserFlows.push(1)
+      return { method: "auto", url: "https://oauth.example/a", instructions: "普通浏览器登录", async callback() { return { access: "bc-b", uid: UID, metadata: { deviceId: "d" } } } }
+    },
+  })
+  await manager.startLogin("browser")
+  assert.equal(browserFlows.length, 1)
   manager.close()
 })
 

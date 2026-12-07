@@ -5,6 +5,7 @@ import { startPanelServer } from "../src/panel-server.mjs"
 
 const fakeManager = {
   closes: 0,
+  loginModes: [],
   async state() {
     return { version: "1.0.0", accounts: [{ id: "a1", name: "小艺Work 200****5621" }], models: [], checkin: { outcome: "inactive", message: "无活动" }, history: [], jobs: [] }
   },
@@ -24,8 +25,9 @@ const fakeManager = {
   async refresh() {
     return { id: "a1" }
   },
-  async startLogin() {
-    return { id: "j1", status: "waiting", method: "code", url: "https://oauth.example/x", instructions: "粘贴回调" }
+  async startLogin(mode) {
+    fakeManager.loginModes.push(mode)
+    return { id: "j1", status: "waiting", method: "code", url: "https://oauth.example/x", instructions: "扫码引导" }
   },
   async callback() {
     return { id: "j1", status: "done" }
@@ -151,4 +153,17 @@ test("关闭工作台会同时通知 manager 收尾", async () => {
   const extra = await startPanelServer({ manager: fakeManager, port: 0 })
   await extra.close()
   assert.ok(fakeManager.closes >= 1)
+})
+
+test("登录入口：mode=qr 走扫码流程，缺省走浏览器流程", async () => {
+  const token = tokenOf(await (await fetch(`${base}/`)).text())
+  const post = (body) =>
+    fetch(`${base}/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Xiaoyi-Token": token },
+      body: JSON.stringify(body),
+    })
+  assert.equal((await post({ mode: "qr" })).status, 200)
+  assert.equal((await post({})).status, 200)
+  assert.deepEqual(fakeManager.loginModes.slice(-2), ["qr", "browser"])
 })

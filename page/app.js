@@ -44,6 +44,7 @@ async function reload(){await loadState();await loadDetails()}
 function stopPoll(){if(timer)clearTimeout(timer);timer=null}
 async function poll(){stopPoll();if(!loginId)return;try{await loadState();const j=state.jobs.find(j=>j.id===loginId);if(j&&j.status!=='waiting'){loginId=null;$('login-status').hidden=true;notice(j.status==='done'?'登录已完成，账号已保存到 Magpie。':'登录流程已结束，可重新登录。',j.status!=='done');await reload();return}}catch(e){notice(e.message,true)}if(loginId)timer=setTimeout(poll,1500)}
 $('login').onclick=()=>busy(async()=>{const j=await api('api/login',{});loginId=j.id;$('login-instructions').textContent=j.instructions;$('login-link').href=j.url;$('callback-row').hidden=j.method!=='code';$('login-status').hidden=false;notice('登录流程已准备好，请点击“打开华为登录页”完成授权。');void poll()})
+$('login-qr').onclick=()=>busy(async()=>{const j=await api('api/login',{mode:'qr'});loginId=j.id;$('login-instructions').textContent=j.instructions;$('login-link').href=j.url;$('callback-row').hidden=j.method!=='code';$('login-status').hidden=false;notice('扫码登录：在授权页选择“扫码登录”，用华为云 App 扫页面二维码并在手机上确认。');void poll()})
 $('submit-callback').onclick=()=>busy(async()=>{await api('api/login/callback',{id:loginId,value:$('callback-value').value});$('callback-value').value='';await poll()})
 $('cancel-login').onclick=()=>busy(async()=>{await api('api/login/cancel',{id:loginId});loginId=null;stopPoll();$('login-status').hidden=true;notice('本次登录已取消。')})
 $('import-local').onclick=()=>busy(async()=>{await api('api/import/local',{});notice('本机账号已导入并保存。');await reload()})

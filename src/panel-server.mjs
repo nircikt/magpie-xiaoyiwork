@@ -49,7 +49,7 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
         "/api/import/local": () => manager.importLocal(signal),
         "/api/import/json": () => manager.importJson(body.account),
         "/api/refresh": () => manager.refresh(body.id),
-        "/api/login": () => manager.startLogin(),
+        "/api/login": () => manager.startLogin(body.mode === "qr" ? "qr" : "browser"),
         "/api/login/callback": () => manager.callback(body.id, body.value),
         "/api/login/cancel": () => manager.cancelLogin(body.id),
       }

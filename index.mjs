@@ -12,6 +12,7 @@ import { staticModelTable, providerModelTable } from "./src/models.mjs"
 import { forwardChat, modelsResponse, fresherCredential } from "./src/gateway.mjs"
 import { importFromClient, refreshAccount } from "./src/auth.mjs"
 import { beginBrowserLogin } from "./src/browser-login.mjs"
+import { beginQrLogin } from "./src/qr-login.mjs"
 import { READERS } from "./src/client-store.mjs"
 import { fetchBilling, fetchPointLedger } from "./src/desktop-api.mjs"
 import { buildUsage, usageError } from "./src/usage.mjs"
@@ -234,6 +235,19 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
           async authorize(_inputs, opts = {}) {
             try {
               return await beginBrowserLogin({ signal: opts?.signal })
+            } catch (e) {
+              return { type: "failed", error: String(e?.message ?? e) }
+            }
+          },
+        },
+
+        {
+          type: "oauth",
+          label: "华为云扫码登录",
+          labels: { en: "Sign in with Huawei Cloud QR" },
+          async authorize(_inputs, opts = {}) {
+            try {
+              return await beginQrLogin({ signal: opts?.signal })
             } catch (e) {
               return { type: "failed", error: String(e?.message ?? e) }
             }
