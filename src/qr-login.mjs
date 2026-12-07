@@ -5,8 +5,8 @@ import { beginBrowserLogin } from "./browser-login.mjs"
 // 页面二维码并在手机上确认，PC 浏览器随后自动跳回本机回调，插件收到 code。
 // 授权流程与「浏览器登录」完全同一条 PKCE 链路，这里只替换入口文案与引导。
 export const QR_INSTRUCTIONS =
-  "在打开的华为授权页里点「扫码登录」，用华为云 App（或华为账号 App）扫页面上的二维码，" +
-  "在手机上确认后，页面会自动跳回 Magpie 完成登录。授权页没有扫码入口时，用账号密码登录同样可以。"
+  "授权页左侧就是登录二维码：用手机的「控制中心 > 扫一扫」，或「设置 > 华为账号 > 扫一扫」扫描它，" +
+  "在手机上确认后，页面会自动跳回 Magpie 完成登录。扫不了码时，直接在右侧输入手机号/账号和密码登录也行。"
 
 export const _test = { hooks: { beginBrowserLogin } }
 
