@@ -1,11 +1,19 @@
 # 更新记录
 
+## 1.0.7 — 2026-12-14
+
+- 中继：429 统一带 `retry-after`，402/403 不重试且保留登录态；错误码表归一；408/401 重试每次换 `x-magpie-req-id` / `x-hag-trace-id`。
+- SSE：连接头超时与正文 idle 分开，keepalive 不续 idle 窗；`[DONE]` 缺 finish_reason 当 `stop`，EOF 无 DONE 报 504；usage 不编造 0；n>1 聚合全部 choices；空正文/坏 tool_call 不得假成功。
+- 工具：AL1 工具名可逆编码 + 48/64 字符上限；扁平 tool_choice 与无工具删除；`$ref` 兄弟约束可满足化。
+- 工作台：端口冲突顺延并 follower/watch + dispose；IPv4 + ::1、localhost 与 Origin/CSP/ACAO 全通；每页令牌恒时比较、CSP 禁止嵌套、入口闸门防 REMOTE DoS；取消/超时按人话渲染，refresh 强制回源；机器可读 degraded/errors/timed_out；续期 claim + do_not_retry。
+- 认证：refresh 返回合并友好结构；明确的 AUTH_UNAUTHORIZED 判据；refresh_token 粒度的单飞锁；首登保留 cookieHeader/csrfToken。
+
 ## 1.0.6 — 2026-12-14
 
 ### 全面自检修复（证据见工作区 audit-xiaoyiwork-20261214/）
 
 - 安全：工作台拒绝 `Origin:null`，页面令牌改为每页独立；异版本/异存储邻居不再被误复用，follower 关闭后不再留下死端口。
-- 协议与取消：200 JSON 业务错误按业务码归一；取消保 499 不再误报 504；408 重试共用幂等键；SSE 多行/CR-only、`[DONE]` 终止、2MiB carry 上限、错误体读取限时限量；交回响应后取消透传上游。
+- 协议与取消：200 JSON 业务错误按业务码归一；取消保 499 不再误报 504；408 重试共用幂等键；SSE 多行/CR-only、`[DONE]` 终止、1MiB carry 上限、错误体读取限时限量；交回响应后取消透传上游。
 - 工具与模型：工具返回普通对象并对 `args=null` 给出可行动错误；`$ref` 兄弟 `allOf` 不再互相覆盖；空名工具调用不再发出。
 - 稳定性：注入时钟贯穿账号状态/导入校验；极端 `expires` 在保存前拒绝；本机导入缺有效期直接拒绝；取消不再被吞成成功并污染 60s 缓存；换凭据强制刷新不搭旧任务；全失败回落上次成功快照并标注时间。
 - 一致性：状态与页面版本从 package.json 读取；README 与实现逐项对齐；本期发放分母不再用已过期发放。

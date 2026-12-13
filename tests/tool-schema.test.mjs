@@ -14,10 +14,30 @@ test("$ref 内联到本地 $defs，保留兄弟约束", () => {
   })
   assert.equal(out.$defs, undefined)
   assert.deepEqual(out.properties.at, { type: "object", properties: { x: { type: "number" } } })
-  assert.equal(out.properties.tagged.description, "带说明的引用")
-  assert.deepEqual(out.properties.tagged.allOf, [
-    { type: "object", properties: { x: { type: "number" } } },
-  ])
+  // 纯注释类兄弟键直接覆盖到目标上：不需要 allOf（AL3 的可满足性坑）。
+  assert.deepEqual(out.properties.tagged, {
+    type: "object",
+    properties: { x: { type: "number" } },
+    description: "带说明的引用",
+  })
+  assert.equal(out.properties.tagged.allOf, undefined)
+})
+
+test("$ref 兄弟里有非注释约束时才走 allOf，且不留下不可满足的 additionalProperties:false", () => {
+  const out = normalizeSchema({
+    $defs: { closed: { type: "object", properties: { a: { type: "string" } }, additionalProperties: false } },
+    type: "object",
+    properties: {
+      both: { $ref: "#/$defs/closed", required: ["a"] },
+    },
+  })
+  const both = out.properties.both
+  assert.equal(both.required[0], "a")
+  assert.equal(both.allOf.length, 1)
+  // 目标分支照样保留 properties，但必须摘掉 additionalProperties:false，
+  // 否则 allOf 两条分支各自只认自己那份 properties，schema 永远无法满足。
+  assert.equal(both.allOf[0].additionalProperties, undefined)
+  assert.deepEqual(both.allOf[0].properties, { a: { type: "string" } })
 })
 
 test("JSON Pointer 转义 ~0 / ~1 按规范还原", () => {

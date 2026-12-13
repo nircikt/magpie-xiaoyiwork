@@ -57,6 +57,30 @@ test("工作台只监听本机，返回插件身份", async () => {
   assert.equal((await res.json()).plugin, "magpie-xiaoyiwork-unified")
 })
 
+test("工作台：CSP 禁止嵌套、Origin 白名单放行、OPTIONS 带 ACAO", async () => {
+  const res = await fetch(`${base}/`, { headers: { Origin: `http://localhost:${new URL(base).port}` } })
+  assert.match(res.headers.get("content-security-policy"), /frame-ancestors 'none'/)
+  assert.equal(res.headers.get("x-frame-options"), "DENY")
+  const pre = await fetch(`${base}/api/hello`, {
+    method: "OPTIONS",
+    headers: {
+      Origin: `http://localhost:${new URL(base).port}`,
+      "Access-Control-Request-Method": "POST",
+    },
+  })
+  assert.ok(pre.headers.get("access-control-allow-origin")?.length)
+  assert.match((pre.headers.get("vary") || "").toLowerCase(), /origin/)
+})
+
+test("工作台：嵌入型请求不给页面令牌，防远程 no-cors 灌满令牌池", async () => {
+  const res = await fetch(`${base}/`, {
+    headers: { "Sec-Fetch-Dest": "image", "Sec-Fetch-Site": "cross-site" },
+  })
+  assert.equal(res.status, 403)
+  const body = await res.json()
+  assert.equal(body.code, "not_document")
+})
+
 test("页面：带 CSP、内联样式与一次性令牌，且不留模板占位符", async () => {
   const res = await fetch(`${base}/`)
   assert.equal(res.status, 200)
@@ -215,7 +239,7 @@ test("多个宿主抢同一端口：同插件+同版本+同存储身份才复用
   }
 })
 
-test("端口被同插件但版本/存储身份不符者占用：拒绝复用", async () => {
+test("端口被同插件但版本/存储身份不符者占用：不复用，顺延到下一个端口就绪", async () => {
   const { createServer } = await import("node:http")
   const identity = await panelIdentity()
   const other = createServer((req, res) => {
@@ -225,7 +249,12 @@ test("端口被同插件但版本/存储身份不符者占用：拒绝复用", a
   await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
   const port = other.address().port
   try {
-    await assert.rejects(() => startPanelServer({ manager: fakeManager, port }), (err) => err.code === "EADDRINUSE")
+    const handle = await startPanelServer({ manager: fakeManager, port })
+    assert.equal(handle.reused, false, "身份不符的占用者不能被复用")
+    assert.equal(handle.fallbackFrom, port)
+    assert.notEqual(handle.port, port, "必须在别的端口真正监听，不能假装就绪")
+    assert.equal((await fetch(`http://127.0.0.1:${handle.port}/api/hello`)).status, 200)
+    await handle.close()
   } finally {
     other.closeAllConnections?.()
     await new Promise((resolve) => other.close(resolve))
@@ -252,7 +281,7 @@ test("占用者退出后不再返回缓存的死 follower", async () => {
   await fresh.close()
 })
 
-test("端口被别的程序占用：明确报错，不冒充就绪", async () => {
+test("端口被别的程序占用：顺延端口但不冒充就绪", async () => {
   const { createServer } = await import("node:http")
   const other = createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" })
@@ -261,8 +290,14 @@ test("端口被别的程序占用：明确报错，不冒充就绪", async () =>
   await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
   const port = other.address().port
   try {
-    await assert.rejects(() => startPanelServer({ manager: fakeManager, port }), (err) => err.code === "EADDRINUSE")
+    const handle = await startPanelServer({ manager: fakeManager, port })
+    assert.equal(handle.reused, false)
+    assert.equal(handle.fallbackFrom, port)
+    assert.notEqual(handle.port, port)
+    assert.equal((await fetch(`http://127.0.0.1:${handle.port}/api/hello`)).status, 200)
+    await handle.close()
   } finally {
+    other.closeAllConnections?.()
     await new Promise((resolve) => other.close(resolve))
   }
 })

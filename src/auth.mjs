@@ -118,24 +118,45 @@ function sessionRefreshFor(session, uid, fallback) {
     : fallback
 }
 
-function isAuthRejection(err) {
-  const status = Number(err?.status) || 0
+export function isAuthCode(value) {
+  if (!value || typeof value !== "object") return false
+  const status = Number(value.status ?? value.upstreamStatus) || 0
   if (status === 401 || status === 403) return true
-  return String(err?.code ?? "") === CODES.sessionExpired
+  const code = String(value.code ?? "")
+  return Boolean(code) && /AUTH_UNAUTHORIZED|SESSION_EXPIRED|TOKEN_EXPIRED|CREDENTIAL_INVALID/i.test(code)
+}
+
+function isAuthRejection(err) {
+  if (!err || typeof err !== "object") return false
+  // 只把「明确的认证失败」当续期失败。5xx/网络错误/上游格式变了都不是凭据失效，
+  // 旧代码把 status>=400 全算失效，误杀后可恢复的刷新。
+  if (isAuthCode(err)) return true
+  const body = err.body ?? err.response?.body ?? err.payload
+  if (body && typeof body === "object" && String(body.code ?? "") === CODES.sessionExpired) return true
+  return false
+}
+
+export function refreshLockKey(auth) {
+  if (!auth || typeof auth !== "object") return ""
+  const uid = String(auth.uid ?? "").trim()
+  const token = String(auth.refresh ?? auth.refreshToken ?? "").trim()
+  // 没有 refresh_token 就没法安全去重，直接放行各自执行。
+  if (!uid || !token) return ""
+  return `${uid}\u0000${token}`
 }
 
 export async function refreshAccount(auth) {
   if (!auth || typeof auth !== "object") return undefined
-  const uid = String(auth.uid ?? "").trim()
-  if (!uid) return refreshAccountOnce(auth)
+  const key = refreshLockKey(auth)
+  if (!key) return refreshAccountOnce(auth)
 
-  const running = inFlightRefreshes.get(uid)
+  const running = inFlightRefreshes.get(key)
   if (running) return running
 
   const task = refreshAccountOnce(auth).finally(() => {
-    if (inFlightRefreshes.get(uid) === task) inFlightRefreshes.delete(uid)
+    if (inFlightRefreshes.get(key) === task) inFlightRefreshes.delete(key)
   })
-  inFlightRefreshes.set(uid, task)
+  inFlightRefreshes.set(key, task)
   return task
 }
 

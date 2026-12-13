@@ -336,7 +336,7 @@ function pendingSetup(onBilling) {
   return { manager, calls }
 }
 
-test("details：首调用方取消 → 可机器读 cancelled，不写缓存、不记 partial", async () => {
+test("details：首调用方取消 → 只有它自己拿 cancelled，搭车方照常拿结果", async () => {
   let release
   const gate = new Promise((r) => { release = r })
   const { manager, calls } = pendingSetup(async (creds) => {
@@ -353,16 +353,20 @@ test("details：首调用方取消 → 可机器读 cancelled，不写缓存、�
   release()
   const a = await one
   const b = await two
+  // 取消是每个调用方各自的：一个人点掉自己的请求不能毁掉别人的结果。
   assert.equal(a.cancelled, true)
-  assert.equal(b.cancelled, true)
   assert.match(a.reason, /取消/)
+  assert.equal(a.timed_out, false)
+  assert.equal(b.cancelled, undefined, "搭车方不该被别人的取消连坐")
+  assert.equal(b.usage.windows[0].balance, 200)
+  assert.equal(b.degraded, false)
+  assert.equal(calls.billing, 1, "仍应只打一次上游")
+  assert.equal((await manager.details("acct1")).usage.windows[0].balance, 200, "成功轮进入 60 秒缓存")
   assert.equal(calls.billing, 1)
-  assert.equal((await manager.details("acct1")).usage.windows[0].balance, 200, "取消轮不得进入 60 秒缓存")
-  assert.equal(calls.billing, 2)
   assert.equal((await manager.state()).history.length, 0, "取消不得记为 daily-check partial")
 })
 
-test("details：搭车方取消也进入合并 signal", async () => {
+test("details：搭车方取消不影响发起方", async () => {
   let release
   const gate = new Promise((r) => { release = r })
   const { manager } = pendingSetup(async (creds) => {
@@ -377,8 +381,82 @@ test("details：搭车方取消也进入合并 signal", async () => {
   await new Promise((r) => setTimeout(r, 10))
   follower.abort()
   release()
-  assert.equal((await one).cancelled, true)
+  assert.equal((await one).cancelled, undefined)
+  assert.equal((await one).usage.windows[0].balance, 200)
   assert.equal((await two).cancelled, true)
+})
+
+test("details：取消结果带机器标记，签到状态不再假称 inactive", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const { manager } = pendingSetup(async (creds) => {
+    await gate
+    creds.signal?.throwIfAborted()
+    return { points: 200 }
+  })
+  const ac = new AbortController()
+  const p = manager.details("acct1", { signal: ac.signal })
+  await new Promise((r) => setTimeout(r, 10))
+  ac.abort()
+  release()
+  const out = await p
+  assert.equal(out.cancelled, true)
+  assert.equal(out.degraded, true)
+  assert.equal(out.timed_out, false)
+  assert.deepEqual(out.errors, ["cancelled"])
+  assert.equal(out.checkin.outcome, "unknown", "取消不能展示成没有签到活动")
+})
+
+test("refresh：在途 claim 返回 ambiguous/do_not_retry，不邀请用户重复点", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const auth = account()
+  const { manager } = (() => {
+    const client = { auth: { async set() {} } }
+    return {
+      manager: createManager({
+        client,
+        accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth }],
+        billing: async () => ({ points: 1 }),
+        ledger: async () => [],
+        benefits: async () => [],
+        renew: async () => {
+          await gate
+          return { access: "bc-3", refresh: "rt-3", expires: NOW + 1000 }
+        },
+        now: () => NOW,
+      }),
+    }
+  })()
+  const one = manager.refresh("acct1")
+  await new Promise((r) => setTimeout(r, 10))
+  const two = await manager.refresh("acct1")
+  assert.equal(two.ambiguous, true)
+  assert.equal(two.do_not_retry, true)
+  assert.equal(two.code, "refresh_in_flight")
+  release()
+  await one
+})
+
+test("refresh：明确的 401 判为 refresh_rejected 且 do_not_retry", async () => {
+  const auth = account()
+  const manager = createManager({
+    client: { auth: { async set() {} } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth }],
+    billing: async () => ({ points: 1 }),
+    ledger: async () => [],
+    benefits: async () => [],
+    renew: async () => {
+      const e = new Error("AUTH_UNAUTHORIZED")
+      e.status = 401
+      throw e
+    },
+    now: () => NOW,
+  })
+  await assert.rejects(
+    () => manager.refresh("acct1"),
+    (err) => err.code === "refresh_rejected" && err.do_not_retry === true && err.ambiguous === false,
+  )
 })
 
 test("save：新凭据作废在途任务，refresh:true 不搭旧 epoch", async () => {

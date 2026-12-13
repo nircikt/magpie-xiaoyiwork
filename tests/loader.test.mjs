@@ -882,7 +882,7 @@ test("只有 408 重试：200 流开始后与其它状态码都只打一次上�
   assert.equal(failCalls.length, 1, "非 408 状态码不重试")
 })
 
-test("HTTP 200 + SSE error 首帧 → 402 JSON 错误信封（不再伪装成功流）", async () => {
+test("HTTP 200 + SSE error 首帧 → 502 JSON 错误信封（不再伪装成功流）", async () => {
   stubFetch(
     () => new Response(ERROR_SSE, { status: 200, headers: { "content-type": "text/event-stream" } }),
   )
@@ -983,8 +983,14 @@ test("错误映射：HTTP status / 厂商 error.code → 冻结词表", () => {
     [429, '{"message":"Too many requests, please retry later."}', 429, "rate_limited"],
     [500, "{}", 503, "upstream_unavailable"],
     [503, "{}", 503, "upstream_unavailable"],
-    [404, '{"message":"Not Found"}', 502, "upstream_error"],
+    [404, '{"message":"Not Found"}', 404, "model_not_found"],
     [408, '{"message":"Request Timeout."}', 504, "upstream_timeout"],
+    // O16/T1：网关自身超时是 504，不能被压成 503 触发换号+指数退避。
+    [504, "{}", 504, "upstream_timeout"],
+    // X5：409 是可预期的并发撞车，落 502 会让宿主对同账号继续重试。
+    [409, "{}", 409, "concurrency_conflict"],
+    [422, '{"message":"bad field"}', 400, "invalid_request"],
+    [405, "{}", 501, "not_implemented"],
   ]
   for (const [status, body, expectedStatus, expectedCode] of httpCases) {
     const mapped = mapUpstreamError(status, body)
@@ -994,11 +1000,21 @@ test("错误映射：HTTP status / 厂商 error.code → 冻结词表", () => {
     assert.ok(mapped.message.length > 0)
   }
 
+  // U6：账号级能力 403 不是欠费也不是掉登录，转成 429 + 1s 短退避。
+  const forbidden = mapUpstreamError(403, '{"message":"model not enabled for this account"}')
+  assert.equal(forbidden.status, 429)
+  assert.equal(forbidden.code, "rate_limited")
+  assert.equal(forbidden.retryAfter, 1)
+
   const frameCases = [
     [{ code: "111110", message: "用户权益校验失败" }, 402, "insufficient_quota"],
     [{ code: "11115", message: "server inner" }, 502, "upstream_error"],
     [{ code: "server_error", message: "现在访问有点拥挤" }, 503, "upstream_unavailable"],
     [{ code: "model_unavailable", message: "model is unavailable" }, 404, "model_not_found"],
+    // 数字码/数字串业务码必须升格到 HTTP 语义，不能一律 502。
+    [{ code: 401, message: "login expired" }, 401, "session_expired"],
+    [{ code: "quota_exhausted", message: "no quota left" }, 402, "insufficient_quota"],
+    [{ code: "rate_limited", message: "slow down" }, 429, "rate_limited"],
   ]
   for (const [error, expectedStatus, expectedCode] of frameCases) {
     const mapped = mapErrorFrame(error)
@@ -1774,7 +1790,7 @@ test("200 + JSON 正常补全（非 SSE）→ 非流式归一成 chat.completion
   assert.equal(body.choices[0].message.content, "hi")
 })
 
-test("408 重试链共用一个幂等键 x-magpie-req-id，trace 每次新", async () => {
+test("408 重试链每次尝试都换 x-magpie-req-id 与 trace（X6）", async () => {
   const calls = stubFetch(
     () => new Response('{"message":"Request Timeout."}', { status: 408 }),
   )
@@ -1786,8 +1802,8 @@ test("408 重试链共用一个幂等键 x-magpie-req-id，trace 每次新", asy
   assert.equal(res.status, 504)
   assert.equal(calls.length, 4)
   const ids = calls.map((call) => new Headers(call.init.headers).get("x-magpie-req-id"))
-  assert.equal(new Set(ids).size, 1, "同一次 forwardChat 的重试必须共用幂等键")
-  assert.ok(ids[0])
+  assert.equal(new Set(ids).size, 4, "每次 attempt 必须重生成 request-id，复用会被上游幂等去重换回旧响应")
+  assert.ok(ids.every(Boolean))
   const traces = calls.map((call) => new Headers(call.init.headers).get("x-hag-trace-id"))
   assert.equal(new Set(traces).size, 4, "每次尝试仍要有独立 trace")
 })
@@ -2035,8 +2051,10 @@ test("无名 tool_call 不下发：流式与非流式都丢弃，晚到名字仍
     method: "POST",
     body: JSON.stringify({ model: "Auto-Model", messages: [], stream: false }),
   })
+  // AG1：全部槽位都没有名字 = 零可用产出，不能发 200 空成功包。
+  assert.equal(dropped.status, 502)
   const droppedBody = await dropped.json()
-  assert.equal(droppedBody.choices[0].message.tool_calls, undefined, "无名字的调用不算调用")
+  assert.equal(droppedBody.error.code, "upstream_error")
 })
 
 test("请求前取消 → 499 aborted（不是 504 超时）", async () => {

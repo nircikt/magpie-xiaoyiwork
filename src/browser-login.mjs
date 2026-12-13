@@ -506,6 +506,8 @@ export async function completeBrowserLogin({ code, verifier, signal } = {}) {
       deviceId,
       credentialCreatedAt: now,
       gateway: GATEWAY_ORIGIN,
+      ...(token?.cookieHeader ? { cookieHeader: String(token.cookieHeader).slice(0, 4096) } : {}),
+      ...(token?.csrfToken ? { csrfToken: String(token.csrfToken).slice(0, 512) } : {}),
     },
   }
 }

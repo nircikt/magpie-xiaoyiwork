@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 
 import { GATEWAY_ORIGIN } from "../src/config.mjs"
 import { CODES, upstreamError } from "../src/errors.mjs"
-import { _test, importFromClient, refreshAccount } from "../src/auth.mjs"
+import { _test, importFromClient, refreshAccount, isAuthCode, refreshLockKey } from "../src/auth.mjs"
 
 const UID = "2008123456785621"
 const NOW = 1_800_000_000_000
@@ -457,6 +457,24 @@ test("refreshAccount：没有 refreshToken 且本机没有更新的票 → 只�
     (err) => err.signIn === "expired",
   )
 })
+test("认证判据：只把明确的 AUTH_UNAUTHORIZED / 401 / 403 当失效", () => {
+  assert.equal(isAuthCode({ status: 401 }), true)
+  assert.equal(isAuthCode({ status: 403 }), true)
+  assert.equal(isAuthCode({ code: "AUTH_UNAUTHORIZED" }), true)
+  assert.equal(isAuthCode({ body: { code: "AUTH_UNAUTHORIZED" } }), false, "信封要由调用方解包")
+  assert.equal(isAuthCode({ status: 500 }), false)
+  assert.equal(isAuthCode({ status: 429 }), false)
+  assert.equal(isAuthCode({ code: "RATE_LIMITED" }), false)
+})
+
+test("refresh 单飞键按 refresh_token 分桶，不按 uid 粗分", () => {
+  const a = { uid: "u1", refresh: "rt-A" }
+  const b = { uid: "u1", refresh: "rt-B" }
+  assert.equal(refreshLockKey(a), refreshLockKey({ ...a }))
+  assert.notEqual(refreshLockKey(a), refreshLockKey(b))
+  assert.equal(refreshLockKey({ uid: "u1", refresh: "" }), "", "无令牌不共用锁")
+})
+
 test("refreshAccount：同 uid 并发续期只发一次 refresh/create（单飞）", async () => {
   let refreshCalls = 0
   let createCalls = 0

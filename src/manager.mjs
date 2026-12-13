@@ -58,6 +58,10 @@ export function parseAccountImport(input, nowMs = Date.now()) {
 }
 export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, now = () => Date.now() } = {}) {
   const cache = new Map(), pending = new Map(), epochs = new Map(), lastGood = new Map(), jobs = new Map(), history = []
+  // 单飞任务自身也必须有上限，且每一轮带序号：被 refresh 顶掉的旧轮不许写缓存。
+  const DETAILS_DEADLINE_MS = 45_000
+  const latestSeq = new Map()
+  const refreshFlights = new Map()
   let activeLogin = null
   const record = row => { history.unshift({ at: new Date(now()).toISOString(), ...row }); history.splice(100) }
   const bumpEpoch = (id) => {
@@ -80,17 +84,38 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     for (const [signal, onAbort] of entry.signals) signal.removeEventListener("abort", onAbort)
     entry.signals.clear()
   }
-  const cancelledValue = (entry, reason) => ({
+  // 取消/超时不能渲染成「无签到活动」：那会让用户以为今天没有奖励可领。
+  const checkinUnknown = () => ({
+    outcome: "unknown",
+    message: "本次没有取到签到状态，请在工作台重新检查",
+    degraded: true,
+  })
+  const cancelledValue = (entry, reason, code = "cancelled") => ({
     account: publicAccount(entry, now()),
     usage: null,
     ledger: [],
     benefits: null,
-    checkin: dailyCheckin(),
+    checkin: checkinUnknown(),
     warnings: [],
     cancelled: true,
+    degraded: true,
+    timed_out: code === "timeout",
+    errors: [code],
     reason: String(reason || "调用方已取消"),
     checkedAt: new Date(now()).toISOString(),
   })
+  // 单个调用方的取消只作用于它自己：共享任务照跑，等不及的那个立刻拿取消结果。
+  function ride(entry, signal, task) {
+    if (!signal) return task.work
+    if (signal.aborted) return Promise.resolve(cancelledValue(entry, "调用方已取消"))
+    const inner = new Promise((resolve) => {
+      const onAbort = () => resolve(cancelledValue(entry, "调用方已取消"))
+      signal.addEventListener("abort", onAbort, { once: true })
+      const done = () => signal.removeEventListener("abort", onAbort)
+      task.work.then(done, done)
+    })
+    return Promise.race([task.work, inner])
+  }
   async function find(id) {
     const list = await accounts()
     const found = list.find(e => e.id === id)
@@ -123,52 +148,75 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     const slot = `${id}\u0000${owner}`
     const epoch = epochs.get(id) || 0
     const hit = cache.get(id)
-    if (!refresh && hit && hit.owner === owner && hit.epoch === epoch && now() - hit.at < 60_000) return hit.value
+    if (!refresh && hit && hit.owner === owner && hit.epoch === epoch && now() - hit.at < 60_000) {
+      return hit.value
+    }
 
     const active = pending.get(id)
-    if (active && active.owner === owner && active.epoch === epoch) {
-      attachSignal(active, signal)
-      return active.work
+    // refresh:true 必须回源，不能搭在途的普通读取上（否则「每日检查」读的是点击前的旧数据）。
+    if (active && active.owner === owner && active.epoch === epoch && !(refresh && !active.refresh)) {
+      return ride(entry, signal, active)
     }
 
     const controller = new AbortController()
-    const active2 = { owner, epoch, controller, signals: new Map(), work: null }
-    attachSignal(active2, signal)
-    const sources = [controller.signal, ...active2.signals.keys()]
-    const combined = AbortSignal.any(sources)
-    let abortWake = () => {}
-    const aborted = new Promise(resolve => {
-      abortWake = resolve
-      combined.addEventListener("abort", resolve, { once: true })
-    })
+    const seq = (latestSeq.get(id) || 0) + 1
+    latestSeq.set(id, seq)
+    const deadline = setTimeout(
+      () => controller.abort(new DOMException("账号信息读取超时", "TimeoutError")),
+      DETAILS_DEADLINE_MS,
+    )
+    deadline.unref?.()
+    const task = { owner, epoch, controller, refresh, seq, work: null }
+    const timeoutReason = () => controller.signal.reason?.name === "TimeoutError"
 
-    active2.work = (async () => {
+    task.work = (async () => {
       try {
         const creds = {
           credential: credentialOf(entry.auth, "access"),
           uid: uidOf(entry.auth),
           deviceId: deviceIdOf(entry.auth),
-          signal: combined,
+          signal: controller.signal,
         }
+        let abortWake = () => {}
+        const aborted = new Promise((resolve) => {
+          abortWake = resolve
+          controller.signal.addEventListener("abort", resolve, { once: true })
+        })
         const settled = await Promise.race([
-          Promise.allSettled([billing(creds), ledger(creds), benefits(entry.auth, { signal: combined })]),
+          Promise.allSettled([billing(creds), ledger(creds), benefits(entry.auth, { signal: controller.signal })]),
           aborted.then(() => null),
         ])
-        combined.removeEventListener("abort", abortWake)
-        if (settled === null || combined.aborted) return cancelledValue(entry, "账号信息读取已取消")
-        const ok = i => settled[i].status === "fulfilled"
+        controller.signal.removeEventListener("abort", abortWake)
+        if (settled === null || controller.signal.aborted) {
+          return timeoutReason()
+            ? cancelledValue(entry, "账号信息读取超时", "timeout")
+            : cancelledValue(entry, "账号信息读取已取消")
+        }
+        const ok = (i) => settled[i].status === "fulfilled"
         const okCount = [0, 1, 2].filter(ok).length
         const warnings = []
-        if (!ok(0)) warnings.push("会员积分查询失败，请检查登录状态或稍后重试")
-        if (!ok(1)) warnings.push("积分流水暂未读取到")
-        if (!ok(2)) warnings.push("活动权益查询失败，当前状态未知")
+        const errors = []
+        if (!ok(0)) {
+          warnings.push("会员积分查询失败，请检查登录状态或稍后重试")
+          errors.push("usage_failed")
+        }
+        if (!ok(1)) {
+          warnings.push("积分流水暂未读取到")
+          errors.push("ledger_failed")
+        }
+        if (!ok(2)) {
+          warnings.push("活动权益查询失败，当前状态未知")
+          errors.push("benefits_failed")
+        }
+        const flags = { degraded: okCount < 3, errors, timed_out: false }
         const value = {
           account: publicAccount(entry, now()),
           usage: ok(0) ? buildUsage(settled[0].value, { accountId: safeName(entry.auth), ledger: ok(1) ? settled[1].value : [] }) : null,
           ledger: ok(1) ? settled[1].value : [],
           benefits: ok(2) ? settled[2].value : null,
-          checkin: dailyCheckin(),
+          checkin: ok(2) ? dailyCheckin() : { ...checkinUnknown(), errors: ["benefits_failed"] },
           warnings,
+          ...flags,
           checkedAt: new Date(now()).toISOString(),
         }
         if (!okCount) {
@@ -181,24 +229,34 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
               warnings: [...(stale.value.warnings || []), `本次读取失败，显示上次成功结果（读取时间 ${readAt}）`],
               stale: true,
               staleAt: readAt,
+              degraded: true,
+              errors,
+              timed_out: false,
               checkedAt: new Date(now()).toISOString(),
             }
           }
           return value
         }
-        if (combined.aborted) return cancelledValue(entry, "账号信息读取已取消")
+        if (controller.signal.aborted) {
+          return timeoutReason()
+            ? cancelledValue(entry, "账号信息读取超时", "timeout")
+            : cancelledValue(entry, "账号信息读取已取消")
+        }
+        // 只有最新一轮能写缓存：被 refresh 顶掉的旧任务不许覆盖新结果。
         const at = now()
-        cache.set(id, { at, owner, epoch, value })
-        lastGood.set(slot, { at, value })
-        while (lastGood.size > 64) lastGood.delete(lastGood.keys().next().value)
+        if (latestSeq.get(id) === seq) {
+          cache.set(id, { at, owner, epoch, value })
+          lastGood.set(slot, { at, value })
+          while (lastGood.size > 64) lastGood.delete(lastGood.keys().next().value)
+        }
         return value
       } finally {
-        detachSignals(active2)
-        if (pending.get(id) === active2) pending.delete(id)
+        clearTimeout(deadline)
+        if (pending.get(id) === task) pending.delete(id)
       }
     })()
-    pending.set(id, active2)
-    return active2.work
+    pending.set(id, task)
+    return ride(entry, signal, task)
   }
   async function check(id, options = {}) {
     const value = await details(id, { ...options, refresh: true })
@@ -210,11 +268,48 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
   async function importJson(input) { return save(parseAccountImport(input, now())) }
   async function refresh(id) {
     const entry = await find(id)
-    const next = await renew(entry.auth)
-    if (!next?.access) throw new Error("尚未取得续期凭据，请重新登录")
-    const live = await find(id)
-    if (live.auth.access !== entry.auth.access) throw new Error("账号状态已更新，请刷新工作台后重试")
-    return save({ ...entry.auth, ...next, uid: entry.auth.uid }, entry)
+    const token = String(entry.auth.refresh ?? "")
+    if (!token) throw Object.assign(new Error("这个账号没有可用的续期凭据，请重新登录"), { code: "no_refresh_token" })
+    // 幂等键用 refresh_token 而不是 uid：同一账号换了令牌就是另一笔写入。
+    const claim = `${id}:${digest(token)}`
+    if (refreshFlights.has(claim)) {
+      return {
+        ambiguous: true,
+        do_not_retry: true,
+        code: "refresh_in_flight",
+        error: "这个账号正在续期中，请等当前这次结束后刷新工作台",
+      }
+    }
+    refreshFlights.set(claim, now())
+    try {
+      let next
+      try {
+        next = await renew(entry.auth)
+      } catch (e) {
+        const status = Number(e?.upstreamStatus || e?.status || 0)
+        const definite = status === 400 || status === 401 || status === 403
+        // 已发出的轮换请求失败：上游可能已经把 refresh_token 换掉了，
+        // 再点一次就是拿废令牌打上游，所以必须给机器可读的 do_not_retry。
+        throw Object.assign(
+          new Error(
+            definite
+              ? "续期凭据已失效，请在工作台重新登录"
+              : "续期结果未知，refresh_token 可能已经轮换；请重新登录，不要重复点续期",
+          ),
+          {
+            code: definite ? "refresh_rejected" : "refresh_ambiguous",
+            ambiguous: !definite,
+            do_not_retry: true,
+          },
+        )
+      }
+      if (!next?.access) throw new Error("尚未取得续期凭据，请重新登录")
+      const live = await find(id)
+      if (live.auth.access !== entry.auth.access) throw new Error("账号状态已更新，请刷新工作台后重试")
+      return save({ ...entry.auth, ...next, uid: entry.auth.uid }, entry)
+    } finally {
+      refreshFlights.delete(claim)
+    }
   }
   async function finish(job, value) {
     if (job.running) throw new Error("登录正在完成，请稍候")

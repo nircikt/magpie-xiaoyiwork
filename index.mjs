@@ -47,6 +47,20 @@ const USAGE_TTL_MS = 60_000
 const USAGE_FAILURE_TTL_MS = 5_000
 const usageCache = new Map()
 const usageInflight = new Map()
+
+// 调用方自己的 signal 只作用于它自己：共享任务照跑，等不及的那个调用方立刻拿取消结果。
+function raceCaller(promise, signal, failureOf) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(failureOf("调用方已取消额度查询"))
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(failureOf("调用方已取消额度查询")), {
+        once: true,
+      })
+    }),
+  ])
+}
 let nextUsageInstance = 0
 function usageKeyOf(instance, uid, credential) {
   return `${instance}:${uid}:${credential.slice(-16)}`
@@ -266,9 +280,15 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
   if (_ctx.client?.auth && options.panel !== false) {
     const askedPort = Number(options.panelPort)
     const port = Number.isInteger(askedPort) && askedPort >= 1024 && askedPort <= 65535 ? askedPort : 17356
-    void startPanelServer({ manager, port }).catch(() => {
-      void _ctx.client?.app?.log?.({ body: { service: "xiaoyiwork", level: "warn", message: "工作台端口未就绪，请在插件选项中更换 panelPort；模型服务继续可用。" } })
-    })
+    void startPanelServer({ manager, port })
+      .then((handle) => {
+        if (handle?.fallbackFrom) {
+          void _ctx.client?.app?.log?.({ body: { service: "xiaoyiwork", level: "warn", message: `工作台端口 ${handle.fallbackFrom} 被占用，已在 ${handle.port} 监听；模型服务继续可用。` } })
+        }
+      })
+      .catch((error) => {
+        void _ctx.client?.app?.log?.({ body: { service: "xiaoyiwork", level: "warn", message: `工作台端口未就绪（${String(error?.code || error?.message || "未知原因")}）；模型服务继续可用。` } })
+      })
   }
 
   return {
@@ -352,7 +372,17 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
       ],
 
       async refresh(auth, _provider) {
-        return await refreshAccount(auth)
+        const next = await refreshAccount(auth)
+        if (!next) return next
+        // 宿主按返回对象合并回原账号；这里保留身份字段，避免「refresh 成功但账号消失」。
+        return {
+          type: "oauth",
+          ...(auth && typeof auth === "object" ? auth : {}),
+          ...next,
+          uid: next.uid ?? auth?.uid,
+          accountId: next.accountId ?? auth?.accountId,
+          metadata: { ...(auth?.metadata ?? {}), ...(next.metadata ?? {}) },
+        }
       },
 
       async loader(getAuth, _provider) {
@@ -439,13 +469,23 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
         if (hit && hit.value?.error) usageCache.delete(key)
 
         const running = usageInflight.get(key)
-        if (running) return running
+        if (running) return raceCaller(running, opts?.signal, usageError)
+        if (opts?.signal?.aborted) return usageError("调用方已取消额度查询")
 
-        const task = readUsage({ auth, uid, key, opts, getAuth, localReaders }).finally(() => {
+        // 共享任务不接任何单个调用方的 signal：一个调用方取消不能连坐其他调用方，
+        // 更不能把「已取消」当成账号读取失败写进缓存（否则 5s 内所有人都拿到同一份失败）。
+        const task = readUsage({
+          auth,
+          uid,
+          key,
+          opts: {},
+          getAuth,
+          localReaders,
+        }).finally(() => {
           if (usageInflight.get(key) === task) usageInflight.delete(key)
         })
         usageInflight.set(key, task)
-        return task
+        return raceCaller(task, opts?.signal, usageError)
       },
 
     },

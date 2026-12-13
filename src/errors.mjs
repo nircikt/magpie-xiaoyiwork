@@ -99,7 +99,32 @@ export function upstreamError(message, status = 0, opts = {}) {
   const err = new ApiError(numeric, code, text, opts.body ?? null)
   if (opts.signIn) err.signIn = opts.signIn
   if (opts.internal) err.internal = true
+  if (opts.retryAfter !== undefined) err.retryAfter = opts.retryAfter
   return err
+}
+
+// O9：所有 429 出口都必须带 retry-after（数字秒，1–60，缺失回退 60）。
+// 402 是终局欠费，不附 retry-after（AK6），避免宿主把欠费当限流反复重试。
+const RETRY_AFTER_MIN = 1
+const RETRY_AFTER_MAX = 60
+const RETRY_AFTER_FALLBACK = 60
+
+export function retryAfterSeconds(value, fallback = RETRY_AFTER_FALLBACK) {
+  const raw = value === null || value === undefined ? "" : String(value).trim()
+  if (!raw) return fallback
+  const parsed = Number(raw)
+  if (Number.isFinite(parsed)) {
+    if (parsed <= 0) return fallback
+    return Math.min(RETRY_AFTER_MAX, Math.max(RETRY_AFTER_MIN, Math.round(parsed)))
+  }
+  // HTTP-date 形态（Retry-After 允许日期）
+  const at = Date.parse(raw)
+  if (Number.isFinite(at)) {
+    const delta = Math.ceil((at - Date.now()) / 1000)
+    if (delta > 0) return Math.min(RETRY_AFTER_MAX, Math.max(RETRY_AFTER_MIN, delta))
+    return fallback
+  }
+  return fallback
 }
 
 export function errorCode(err) {
@@ -124,11 +149,10 @@ export function signInHeaders(err) {
   if (code === CODES.sessionExpired) return { "x-magpie-sign-in": "expired" }
   return { "x-magpie-sign-in": "kept" }
 }
-
 export function errorBody(err) {
   const code = errorCode(err)
   const message = String(err?.message ?? "").trim() || DEFAULT_MESSAGES[code] || DEFAULT_MESSAGES.upstream_error
-  return {
+  const body = {
     error: {
       type: "upstream_error",
       code,
@@ -136,19 +160,24 @@ export function errorBody(err) {
       message,
     },
   }
+  // 流内错误帧拿不到响应头，把 retry-after 同时放进 payload，宿主可读。
+  if (statusOfCode(code) === 429) {
+    body.error.retry_after = retryAfterSeconds(err?.retryAfter)
+  }
+  return body
 }
 
 export function errorResponseOf(err, { status } = {}) {
   const payload = errorBody(err)
   const httpStatus = Number(status ?? chatErrorStatus(err)) || 502
   if (status !== undefined) payload.error.status = Number(status)
-  return new Response(JSON.stringify(payload), {
-    status: httpStatus,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      ...signInHeaders(err),
-    },
-  })
+  const headers = {
+    "content-type": "application/json; charset=utf-8",
+    ...signInHeaders(err),
+  }
+  // magpie 的 busy(429) 只看文案挑退避档；缺 retry-after 会退化成指数重试放大器。
+  if (httpStatus === 429) headers["retry-after"] = String(retryAfterSeconds(err?.retryAfter))
+  return new Response(JSON.stringify(payload), { status: httpStatus, headers })
 }
 
 export function classifyNetworkError(e, { aborted = false, status } = {}) {

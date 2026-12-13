@@ -3,7 +3,7 @@ let state={accounts:[],models:[],history:[],jobs:[]}, details=null, detailsError
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n}
 const fmt=v=>v?new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'未提供'
 function notice(text,error=false){$('notice').hidden=false;$('notice').textContent=text;$('notice').className=error?'error':''}
-async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Xiaoyi-Token':WORKSPACE_TOKEN},...(body===undefined?{}:{body:JSON.stringify(body)})});const x=await r.json();if(!r.ok)throw new Error(x.error||'请求未完成');return x}
+async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Xiaoyi-Token':WORKSPACE_TOKEN},...(body===undefined?{}:{body:JSON.stringify(body)})});const x=await r.json();if(!r.ok){const e=new Error((x.code?`【${x.code}】`:'')+(x.error||'请求未完成'));e.code=x.code;throw e}return x}
 async function busy(fn){const buttons=[...document.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{return await fn()}catch(e){notice(e.message,true)}finally{buttons.forEach(b=>b.disabled=false)}}
 function empty(title,text){const e=node('div',null,'empty');e.append(node('strong',title),node('p',text));return e}
 function badge(text){return node('span',text,'badge')}
@@ -25,7 +25,7 @@ function render(){
   if(!details.ledger.length)root.append(empty('暂无可读取的积分流水','服务器未下发流水，或流水接口暂时不可用。'))
   else root.append(table(['时间（服务端）','来源','变动','说明'],details.ledger.map(r=>[r.createTime,r.bizTitle,`${r.change>0?'+':''}${r.change}`,r.bizDescription])))
  }else if(tab==='activities'){
-  const list=node('div',null,'tiles'),ci=node('article',null,'tile');ci.append(node('h3','每日签到'),badge('暂无已核验活动'),node('p',details.checkin.message));list.append(ci)
+  const list=node('div',null,'tiles'),ci=node('article',null,'tile'),co=details.checkin?.outcome;ci.append(node('h3','每日签到'),badge(co==='active'?'可以领取':co==='unknown'?'状态未知':'暂无已核验活动'),node('p',details.checkin?.message||'每日签到状态待检查'));list.append(ci)
   if(details.benefits===null){const t=node('article',null,'tile');t.append(node('h3','活动权益状态未知'),node('p','查询未成功，点击“刷新权益”重试。'));list.append(t)}
   else if(!details.benefits.length){const t=node('article',null,'tile');t.append(node('h3','当前没有活动权益包'),node('p','会员积分可在总览查看，活动权益以账号实际下发为准。'));list.append(t)}
   else for(const b of details.benefits){const t=node('article',null,'tile');t.append(node('h3',b.name),node('p',b.detail||'服务端未提供明细'),badge(b.status==='expired'?'已到期':'已下发权益'),node('p',`到期：${fmt(b.expires)}`));if(b.remaining!==null)t.append(node('p',`剩余 ${b.remaining} 点`,'value'));list.append(t)}
@@ -35,10 +35,10 @@ function render(){
   for(const w of details.usage?.windows||[]){const t=node('article',null,'tile');t.append(node('h3',w.name),node('p',w.display||w.balance,'value'));if(Number.isFinite(w.used)){const p=node('progress');p.max=100;p.value=w.used;t.append(p)}list.append(t)}
   const b=node('article',null,'tile');b.append(node('h3','活动权益包'),node('p',details.benefits===null?'状态未知':`${details.benefits.filter(p=>p.status!=='expired').length} 项有效权益`,'value'),node('p','在“活动与签到”中查看明细和到期时间。'));list.append(b);root.append(list)
  }
- if(details.warnings?.length){const notes=node('div',null,'notes');details.warnings.forEach(w=>notes.append(node('p',w)));root.append(notes)}
+ const notes=node('div',null,'notes');if(details.cancelled)notes.append(node('p',details.timed_out?'本次读取超时，权益状态未知，请重试。':'本次读取已取消，权益状态未知。'));if(details.degraded&&!details.cancelled)notes.append(node('p','本次有部分数据没读到，页面标为未知的项目不代表没有。'));if(details.stale)notes.append(node('p','当前显示的是上一次成功读取的结果。'));(details.warnings||[]).forEach(w=>notes.append(node('p',w)));if(notes.childNodes.length)root.append(notes)
  root.append(node('p',`最近检查 ${fmt(details.checkedAt)} · 所有到期时间按北京时间显示`,'notes'))
 }
-async function loadState(){const old=$('account').value;state=await api('api/state');if(state.version&&$('app-version'))$('app-version').textContent='v'+state.version;$('count').textContent=state.accounts.length;$('models-count').textContent=state.models.length;const sel=$('account');sel.replaceChildren();if(!state.accounts.length)sel.append(new Option('请先登录',''));else state.accounts.forEach(a=>sel.append(new Option(a.name+(a.status==='expired'?' · 已过期':''),a.id)));if(state.accounts.some(a=>a.id===old))sel.value=old;render()}
+async function loadState(){const old=$('account').value;state=await api('api/state');if(state.version&&$('app-version'))$('app-version').textContent='v'+state.version;$('count').textContent=state.accounts.length;$('models-count').textContent=state.models.length;const vision=$('vision-count');if(vision)vision.replaceChildren(document.createTextNode(String(state.models.filter(m=>m.attachment).length)),Object.assign(document.createElement('em'),{textContent:'个模型'}));const sel=$('account');sel.replaceChildren();if(!state.accounts.length)sel.append(new Option('请先登录',''));else state.accounts.forEach(a=>sel.append(new Option(a.name+(a.status==='expired'?' · 已过期':''),a.id)));if(state.accounts.some(a=>a.id===old))sel.value=old;render()}
 async function loadDetails(refresh=false){const a=selected();if(!a)return render();try{details=await api('api/details',{id:a.id,refresh});detailsError=''}catch(e){details=null;detailsError=String(e?.message??e??'账号信息读取失败');throw e}finally{render()}}
 async function reload(){await loadState();await loadDetails()}
 function stopPoll(){if(timer)clearTimeout(timer);timer=null}
@@ -52,9 +52,9 @@ $('import-json').onclick=()=>$('import-dialog').showModal()
 $('close-import').onclick=()=>{$('json-input').value='';$('import-dialog').close()}
 $('json-form').onsubmit=e=>{e.preventDefault();void busy(async()=>{let account;try{account=JSON.parse($('json-input').value)}catch{throw new Error('请检查账号 JSON 格式')}await api('api/import/json',{account});$('json-input').value='';$('import-dialog').close();notice('账号已保存到 Magpie。');await reload()})}
 $('refresh-state').onclick=()=>busy(reload)
-$('read-account').onclick=()=>busy(async()=>{await loadDetails(true);notice('权益状态已刷新。')})
-$('renew').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');await api('api/refresh',{id:selected().id});notice('登录凭据已更新。');await reload()})
-$('check').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');details=await api('api/check',{id:selected().id});detailsError='';await loadState();render();notice('每日检查已完成；签到与权益状态见“活动与签到”。')})
+$('read-account').onclick=()=>busy(async()=>{await loadDetails(true);notice(details?.cancelled?(details.timed_out?'读取超时，请重试。':'读取已取消。'):'权益状态已刷新。',Boolean(details?.cancelled))})
+$('renew').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');const out=await api('api/refresh',{id:selected().id});if(out&&out.error){notice((out.code?`【${out.code}】`:'')+out.error+((out.do_not_retry||out.ambiguous)?'（不要重复点续期）':''),true);return}notice('登录凭据已更新。');await reload()})
+$('check').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');details=await api('api/check',{id:selected().id});detailsError='';await loadState();render();if(details?.cancelled)return notice(details.timed_out?'每日检查超时，签到状态未知，请重试。':'每日检查已取消，签到状态未知。',true);notice(details?.degraded?'每日检查完成，但有部分数据没读到；签到与权益状态见“活动与签到”。':'每日检查已完成；签到与权益状态见“活动与签到”。',Boolean(details?.degraded))})
 $('account').onchange=()=>busy(async()=>{details=null;detailsError='';render();await loadDetails()})
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-selected',String(x===b)));render()})
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopPoll();else if(loginId)void poll()})
