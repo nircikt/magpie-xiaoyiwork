@@ -1125,8 +1125,15 @@ export function toAccount({ entry, session, deviceId }) {
   const device = String(deviceId ?? "").trim()
   if (!device) throw clientError(SIGN_IN_REQUIRED, "算不出设备标识（机器 ID），无法导入小艺Work 的登录态")
 
+  const hasWindow = Number.isFinite(entry?.validTimeSec) && entry.validTimeSec > 0 &&
+    Number.isFinite(entry?.createdAt) && entry.createdAt > 0
   const expires = credentialExpiryMs(entry?.validTimeSec, entry?.createdAt)
-  if (expires > 0 && expires <= Date.now()) throw clientError(SESSION_EXPIRED, EXPIRED_MESSAGE)
+  // 缺时间窗时 expires=0 不能被当成"未过期"放行：refreshAccount 随后必然
+  // 判 expired，用户会在导入成功后再失败一次。直接给出可行动提示。
+  if (!hasWindow || expires <= 0) {
+    throw clientError(SESSION_EXPIRED, "本机登录态缺少凭据有效期（validTimeSec/createdAt），请打开小艺Work 重新登录后再导入")
+  }
+  if (expires <= Date.now()) throw clientError(SESSION_EXPIRED, EXPIRED_MESSAGE)
 
   return {
     access: credential,

@@ -10,7 +10,7 @@
 <section class="workspace"><div class="toolbar"><label for="account">当前账号</label><select id="account"><option value="">请先登录</option></select><button id="read-account">刷新权益</button><button id="renew">更新登录凭据</button><button id="check">每日检查</button></div>
 <nav aria-label="工作台导航"><button data-tab="overview" aria-selected="true">总览</button><button data-tab="activities">活动与签到</button><button data-tab="models">模型目录</button><button data-tab="ledger">积分流水</button><button data-tab="history">操作记录</button></nav>
 <div id="content"></div></section>
-<footer><span>小艺Work · v1.0.0</span><span>工作台只在本机监听 · 账号由 Magpie 保存</span></footer>
+<footer><span>小艺Work · <span id="app-version">v1.0.6</span></span><span>工作台只在本机监听 · 账号由 Magpie 保存</span></footer>
 </main>
 <dialog id="import-dialog"><form id="json-form"><h2>导入账号 JSON</h2><p>支持 access / businessCredential、uid、deviceId、expires 和 refreshToken 字段。</p><label for="json-input">账号内容</label><textarea id="json-input" rows="9" spellcheck="false" autocomplete="off" placeholder='{"access":"…","uid":"…","deviceId":"…","expires":0}'></textarea><div class="dialog-actions"><button type="button" id="close-import">取消</button><button type="submit" class="primary">保存到 Magpie</button></div></form></dialog>
 <script>/*APP_JS*/</script></body></html>

@@ -2,6 +2,7 @@
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
   sessionExpired: "session_expired",
+  aborted: "aborted",
   auditBlocked: "audit_blocked",
   invalidRequest: "invalid_request",
   modelNotFound: "model_not_found",
@@ -37,6 +38,7 @@ function codeOfStatus(status) {
   if (status === 409) return CODES.concurrencyConflict
   if (status === 422) return CODES.invalidRequest
   if (status === 429) return CODES.rateLimited
+  if (status === 499) return CODES.aborted
   if (status === 501) return CODES.notImplemented
   if (status === 503) return CODES.upstreamUnavailable
   if (status === 504) return CODES.upstreamTimeout
@@ -66,6 +68,8 @@ function statusOfCode(code) {
       return 503
     case CODES.upstreamTimeout:
       return 504
+    case CODES.aborted:
+      return 499
     default:
       return 502
   }
@@ -74,6 +78,7 @@ function statusOfCode(code) {
 const DEFAULT_MESSAGES = Object.freeze({
   sign_in_required: "小艺Work 还没有登录凭据，请先在 magpie 里完成一次登录",
   session_expired: "小艺Work 的登录已失效，请重新登录一次",
+  aborted: "请求已被调用方取消",
   audit_blocked: "小艺Work 上游的内容安全审核拦下了这次请求",
   invalid_request: "小艺Work 网关认为这次请求的参数不合法",
   model_not_found: "小艺Work 网关不认识这个模型 id（或该模型对当前账号不可用）",
@@ -155,8 +160,13 @@ export function classifyNetworkError(e, { aborted = false, status } = {}) {
       : "network"
   return {
     kind,
-    code: kind === "network" ? CODES.upstreamUnavailable : CODES.upstreamTimeout,
-    status: status ?? (kind === "network" ? 503 : 504),
+    code:
+      kind === "network"
+        ? CODES.upstreamUnavailable
+        : kind === "aborted"
+          ? CODES.aborted
+          : CODES.upstreamTimeout,
+    status: status ?? (kind === "network" ? 503 : kind === "aborted" ? 499 : 504),
   }
 }
 

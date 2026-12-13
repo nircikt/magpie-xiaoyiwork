@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id)
-let state={accounts:[],models:[],history:[],jobs:[]}, details=null, tab='overview', loginId=null, timer=null
+let state={accounts:[],models:[],history:[],jobs:[]}, details=null, detailsError='', tab='overview', loginId=null, timer=null
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n}
 const fmt=v=>v?new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'未提供'
 function notice(text,error=false){$('notice').hidden=false;$('notice').textContent=text;$('notice').className=error?'error':''}
@@ -20,7 +20,7 @@ function render(){
   return
  }
  if(!account){root.append(empty('连接你的第一个小艺Work 账号','点击上方“华为账号登录”，或直接导入本机已登录的客户端。'));if(tab==='activities')root.append(node('p',state.checkin?.message||'每日签到状态待检查','notes'));return}
- if(!details||details.account.id!==account.id){root.append(empty('读取账号信息','正在读取会员积分、活动权益和积分流水…'));return}
+ if(!details||details.account.id!==account.id){if(detailsError){const e=node('div',null,'empty');e.append(node('strong','账号信息读取失败'),node('p',detailsError),node('p','点击「刷新权益」重试。'));root.append(e)}else root.append(empty('读取账号信息','正在读取会员积分、活动权益和积分流水…'));if(tab==='activities')root.append(node('p',state.checkin?.message||'每日签到状态待检查','notes'));return}
  if(tab==='ledger'){
   if(!details.ledger.length)root.append(empty('暂无可读取的积分流水','服务器未下发流水，或流水接口暂时不可用。'))
   else root.append(table(['时间（服务端）','来源','变动','说明'],details.ledger.map(r=>[r.createTime,r.bizTitle,`${r.change>0?'+':''}${r.change}`,r.bizDescription])))
@@ -38,8 +38,8 @@ function render(){
  if(details.warnings?.length){const notes=node('div',null,'notes');details.warnings.forEach(w=>notes.append(node('p',w)));root.append(notes)}
  root.append(node('p',`最近检查 ${fmt(details.checkedAt)} · 所有到期时间按北京时间显示`,'notes'))
 }
-async function loadState(){const old=$('account').value;state=await api('api/state');$('count').textContent=state.accounts.length;$('models-count').textContent=state.models.length;const sel=$('account');sel.replaceChildren();if(!state.accounts.length)sel.append(new Option('请先登录',''));else state.accounts.forEach(a=>sel.append(new Option(a.name+(a.status==='expired'?' · 已过期':''),a.id)));if(state.accounts.some(a=>a.id===old))sel.value=old;render()}
-async function loadDetails(refresh=false){const a=selected();if(!a)return render();details=await api('api/details',{id:a.id,refresh});render()}
+async function loadState(){const old=$('account').value;state=await api('api/state');if(state.version&&$('app-version'))$('app-version').textContent='v'+state.version;$('count').textContent=state.accounts.length;$('models-count').textContent=state.models.length;const sel=$('account');sel.replaceChildren();if(!state.accounts.length)sel.append(new Option('请先登录',''));else state.accounts.forEach(a=>sel.append(new Option(a.name+(a.status==='expired'?' · 已过期':''),a.id)));if(state.accounts.some(a=>a.id===old))sel.value=old;render()}
+async function loadDetails(refresh=false){const a=selected();if(!a)return render();try{details=await api('api/details',{id:a.id,refresh});detailsError=''}catch(e){details=null;detailsError=String(e?.message??e??'账号信息读取失败');throw e}finally{render()}}
 async function reload(){await loadState();await loadDetails()}
 function stopPoll(){if(timer)clearTimeout(timer);timer=null}
 async function poll(){stopPoll();if(!loginId)return;try{await loadState();const j=state.jobs.find(j=>j.id===loginId);if(j&&j.status!=='waiting'){loginId=null;$('login-status').hidden=true;notice(j.status==='done'?'登录已完成，账号已保存到 Magpie。':'登录流程已结束，可重新登录。',j.status!=='done');await reload();return}}catch(e){notice(e.message,true)}if(loginId)timer=setTimeout(poll,1500)}
@@ -54,8 +54,8 @@ $('json-form').onsubmit=e=>{e.preventDefault();void busy(async()=>{let account;t
 $('refresh-state').onclick=()=>busy(reload)
 $('read-account').onclick=()=>busy(async()=>{await loadDetails(true);notice('权益状态已刷新。')})
 $('renew').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');await api('api/refresh',{id:selected().id});notice('登录凭据已更新。');await reload()})
-$('check').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');details=await api('api/check',{id:selected().id});await loadState();render();notice('每日检查已完成；签到与权益状态见“活动与签到”。')})
-$('account').onchange=()=>busy(async()=>{details=null;render();await loadDetails()})
+$('check').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登录一个账号');details=await api('api/check',{id:selected().id});detailsError='';await loadState();render();notice('每日检查已完成；签到与权益状态见“活动与签到”。')})
+$('account').onchange=()=>busy(async()=>{details=null;detailsError='';render();await loadDetails()})
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-selected',String(x===b)));render()})
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopPoll();else if(loginId)void poll()})
 void reload().catch(e=>notice(e.message,true))

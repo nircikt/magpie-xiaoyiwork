@@ -4,10 +4,12 @@ import assert from "node:assert/strict"
 
 import { XiaoyiWorkPlugin, _internal } from "../index.mjs"
 import { mapErrorFrame, mapUpstreamError } from "../src/gateway.mjs"
+import { resetFetch } from "../src/runtime.mjs"
 
 const originalFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = originalFetch
+  resetFetch()
 })
 
 const CHAT_URL = "https://hag-drcn.op.dbankcloud.com/celia/v1/sse-api/chat/completions"
@@ -820,7 +822,7 @@ test("连续 4 次 408 → 504 upstream_timeout，保留厂商原文并带重试
   assert.match(body.error.message, /已重试 3 次/)
 })
 
-test("408 退避期间调用方取消 → 立即 504，不再打上游", async () => {
+test("408 退避期间调用方取消 → 立即 499 aborted，不再打上游", async () => {
   const calls = stubFetch(
     () =>
       new Response('{"message":"Request Timeout."}', {
@@ -842,9 +844,10 @@ test("408 退避期间调用方取消 → 立即 504，不再打上游", async (
   })
 
   assert.equal(calls.length, 1, "取消后不许再发下一次尝试")
-  assert.equal(res.status, 504)
+  assert.equal(res.status, 499)
   const body = await res.json()
-  assert.equal(body.error.code, "upstream_timeout")
+  assert.equal(body.error.code, "aborted")
+  assert.equal(body.error.status, 499)
   assert.match(body.error.message, /取消/)
 })
 
@@ -879,7 +882,7 @@ test("只有 408 重试：200 流开始后与其它状态码都只打一次上�
   assert.equal(failCalls.length, 1, "非 408 状态码不重试")
 })
 
-test("HTTP 200 + SSE error 首帧 → 只有错误帧（code+status）后关闭，不先吐正常 chunk", async () => {
+test("HTTP 200 + SSE error 首帧 → 402 JSON 错误信封（不再伪装成功流）", async () => {
   stubFetch(
     () => new Response(ERROR_SSE, { status: 200, headers: { "content-type": "text/event-stream" } }),
   )
@@ -893,15 +896,12 @@ test("HTTP 200 + SSE error 首帧 → 只有错误帧（code+status）后关闭�
     }),
   })
 
-  const payloads = ssePayloads(await res.text())
-  assert.equal(payloads.length, 1, "首帧是 error 时不能先输出正常 chunk")
-  assert.equal(payloads.includes("[DONE]"), false)
-
-  const frame = JSON.parse(payloads[0])
-  assert.equal(frame.error.message, "server inner")
-  assert.equal(frame.error.type, "upstream_error")
-  assert.equal(frame.error.code, "upstream_error")
-  assert.equal(frame.error.status, 502)
+  assert.equal(res.status, 502)
+  const body = await res.json()
+  assert.equal(body.error.message, "server inner")
+  assert.equal(body.error.type, "upstream_error")
+  assert.equal(body.error.code, "upstream_error")
+  assert.equal(body.error.status, 502)
 })
 
 test("流中 SSE error（已发正文后）→ 错误帧后关闭，不补 [DONE]", async () => {
@@ -1718,4 +1718,348 @@ test("宿主带的 provider 前缀模型名发给上游前被剥掉", async () =
   await res.text()
 
   assert.equal(JSON.parse(calls[0].init.body).model, "DeepSeek_V4.1_Flash_VE")
+})
+
+// ---------------------------------------------------------------------------
+// 传输层回归（对应 2026-12-14 审计 relay 组）
+// ---------------------------------------------------------------------------
+
+test("200 + JSON 业务错误信封（content-type application/json）→ 402，两路径同口径", async () => {
+  for (const stream of [true, false]) {
+    const calls = stubFetch(
+      () =>
+        new Response(JSON.stringify({ error: { code: "111110", message: "积分不足" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    )
+    const loader = await makeLoader()
+    const res = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({
+        model: "LLM_DeepSeekV4_Think",
+        messages: [{ role: "user", content: "hi" }],
+        stream,
+      }),
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(res.status, 402, `stream=${stream} 必须按业务码归一`)
+    const body = await res.json()
+    assert.equal(body.error.code, "insufficient_quota")
+    assert.equal(body.error.status, 402)
+    assert.match(body.error.message, /积分不足/)
+  }
+})
+
+test("200 + JSON 正常补全（非 SSE）→ 非流式归一成 chat.completion", async () => {
+  stubFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          id: "json-1",
+          model: "Auto-Model",
+          choices: [{ message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  )
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: false }),
+  })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.object, "chat.completion")
+  assert.equal(body.choices[0].message.content, "hi")
+})
+
+test("408 重试链共用一个幂等键 x-magpie-req-id，trace 每次新", async () => {
+  const calls = stubFetch(
+    () => new Response('{"message":"Request Timeout."}', { status: 408 }),
+  )
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "LLM_DeepSeekV4_Think", messages: [], stream: true }),
+  })
+  assert.equal(res.status, 504)
+  assert.equal(calls.length, 4)
+  const ids = calls.map((call) => new Headers(call.init.headers).get("x-magpie-req-id"))
+  assert.equal(new Set(ids).size, 1, "同一次 forwardChat 的重试必须共用幂等键")
+  assert.ok(ids[0])
+  const traces = calls.map((call) => new Headers(call.init.headers).get("x-hag-trace-id"))
+  assert.equal(new Set(traces).size, 4, "每次尝试仍要有独立 trace")
+})
+
+test("SSE 多行 data: 事件按规范拼接后解析", async () => {
+  const multi =
+    'data: {"id":"multi",\ndata: "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+  stubFetch(() => new Response(multi, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+  })
+  const text = await res.text()
+  assert.equal(res.status, 200)
+  assert.match(text, /"content":"ok"/)
+  assert.equal(text.includes("upstream_timeout"), false)
+})
+
+test("CR-only（\\r\\r）分隔的事件与 CRLF 等价", async () => {
+  const cr =
+    `data: ${JSON.stringify({ id: "cr", choices: [{ delta: { content: "A" } }] })}\r\r` +
+    `data: ${JSON.stringify({ id: "cr", choices: [{ delta: { content: "B" }, finish_reason: "stop" }] })}\r\r`
+  stubFetch(() => new Response(cr, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+  })
+  const text = await res.text()
+  assert.match(text, /"content":"A"/)
+  assert.match(text, /"content":"B"/)
+  assert.equal(text.includes("upstream_timeout"), false)
+})
+
+test("[DONE] 立即结束流，不等 transport EOF", async () => {
+  let upstream
+  stubFetch(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            upstream = controller
+            controller.enqueue(
+              new TextEncoder().encode(
+                `data: ${JSON.stringify({ id: "done", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+              ),
+            )
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+  )
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+  })
+  const text = await Promise.race([
+    res.text(),
+    new Promise((resolve) => setTimeout(() => resolve("__DEADLINE__"), 500)),
+  ])
+  if (upstream) {
+    try {
+      upstream.close()
+    } catch {
+    }
+  }
+  assert.notEqual(text, "__DEADLINE__", "收到 [DONE] 后必须自己收口")
+  assert.equal(text.trim().endsWith("data: [DONE]"), true)
+})
+
+test("无终止符的 carry 超过 1MiB → 502，明确报错而不是无限缓冲", async () => {
+  let upstream
+  stubFetch(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            upstream = controller
+            controller.enqueue(new TextEncoder().encode("data: " + "x".repeat(1024 * 1024 + 16)))
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+  )
+  const loader = await makeLoader()
+  const res = await Promise.race([
+    loader.fetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+    }),
+    new Promise((resolve) => setTimeout(() => resolve("__DEADLINE__"), 2000)),
+  ])
+  assert.notEqual(res, "__DEADLINE__")
+  if (upstream) {
+    try {
+      upstream.close()
+    } catch {
+    }
+  }
+  assert.equal(res.status, 502)
+  assert.match((await res.json()).error.message, /1MiB/)
+})
+
+test("ArrayBuffer 请求体与 Uint8Array 一样被接受", async () => {
+  const calls = stubFetch(
+    () => new Response(STREAM_SSE, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  )
+  const loader = await makeLoader()
+  const buffer = new TextEncoder().encode(
+    JSON.stringify({ model: "Auto-Model", messages: [{ role: "user", content: "hi" }], stream: true }),
+  ).buffer
+  const res = await loader.fetch(CHAT_URL, { method: "POST", body: buffer })
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(calls.length, 1)
+  assert.equal(JSON.parse(calls[0].init.body).model, "Auto-Model")
+})
+
+test("宿主注入 options.fetch：网关与桌面 API 都走注入出口", async () => {
+  let injected = 0
+  const hooks = await XiaoyiWorkPlugin({}, {
+    fetch: async () => {
+      injected += 1
+      return new Response(STREAM_SSE, { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const loader = await hooks.auth.loader(async () => AUTH, {})
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+  })
+  await res.text()
+  assert.equal(injected, 1)
+})
+
+test("交回 Response 后调用方 abort → 流内取消错误帧 + 真正 cancel 上游", async () => {
+  let upstreamCancelled = 0
+  const controller = new AbortController()
+  stubFetch(
+    (_url, init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(
+              new TextEncoder().encode(
+                `data: ${JSON.stringify({ id: "abort", choices: [{ delta: { content: "A" } }] })}\n\n`,
+              ),
+            )
+            init.signal.addEventListener(
+              "abort",
+              () => c.error(new DOMException("cancel", "AbortError")),
+              { once: true },
+            )
+          },
+          cancel() {
+            upstreamCancelled += 1
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+  )
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+    signal: controller.signal,
+  })
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const parts = [decoder.decode((await reader.read()).value)]
+  controller.abort()
+  for (;;) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    parts.push(decoder.decode(chunk.value, { stream: true }))
+  }
+  parts.push(decoder.decode())
+  const text = parts.join("")
+  assert.equal(res.status, 200)
+  assert.match(text, /"status":499/)
+  assert.match(text, /aborted/)
+  assert.ok(upstreamCancelled >= 1, "必须把取消传回上游 reader")
+})
+
+test("无名 tool_call 不下发：流式与非流式都丢弃，晚到名字仍回填", async () => {
+  const fragmented = [
+    {
+      id: "tool",
+      choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"c' } }] } }],
+    },
+    {
+      id: "tool",
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_1", function: { name: "get_weather", arguments: 'ity":"bj"}' } },
+            ],
+          },
+        },
+      ],
+    },
+    { id: "tool", choices: [{ finish_reason: "tool_calls", delta: { content: "" } }] },
+  ]
+    .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+    .join("")
+  const nameless = [
+    { id: "tool2", choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: "{}" } }] } }] },
+    { id: "tool2", choices: [{ finish_reason: "tool_calls", delta: { content: "" } }] },
+  ]
+    .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+    .join("")
+
+  const calls = stubFetch(
+    () => new Response(fragmented, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  )
+  const loader = await makeLoader()
+  const streamed = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+  })
+  const streamText = await streamed.text()
+  assert.match(streamText, /get_weather/)
+  assert.match(streamText, /city/)
+  assert.equal(calls.length, 1)
+
+  const nonStreamCalls = stubFetch(
+    () => new Response(fragmented, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  )
+  const nonStream = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: false }),
+  })
+  const body = await nonStream.json()
+  assert.equal(nonStreamCalls.length, 1)
+  assert.equal(body.choices[0].message.tool_calls[0].id, "call_1")
+  assert.equal(body.choices[0].message.tool_calls[0].function.name, "get_weather")
+
+  stubFetch(
+    () => new Response(nameless, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  )
+  const dropped = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: false }),
+  })
+  const droppedBody = await dropped.json()
+  assert.equal(droppedBody.choices[0].message.tool_calls, undefined, "无名字的调用不算调用")
+})
+
+test("请求前取消 → 499 aborted（不是 504 超时）", async () => {
+  const controller = new AbortController()
+  stubFetch(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("cancel", "AbortError")),
+          { once: true },
+        )
+        setTimeout(() => controller.abort(), 10)
+      }),
+  )
+  const loader = await makeLoader()
+  const res = await loader.fetch(CHAT_URL, {
+    method: "POST",
+    body: JSON.stringify({ model: "Auto-Model", messages: [], stream: true }),
+    signal: controller.signal,
+  })
+  assert.equal(res.status, 499)
+  const body = await res.json()
+  assert.equal(body.error.code, "aborted")
+  assert.equal(body.error.status, 499)
 })

@@ -49,7 +49,10 @@ test("扫码登录：回调端口被占用时进入粘贴链接模式，引导�
     })
   const flow = await beginQrLogin()
   assert.equal(flow.method, "code")
-  assert.equal(flow.instructions, QR_INSTRUCTIONS, "粘贴链接模式下也必须保持扫码引导")
+  // 端口占用时没有本机回调服务：必须保留"粘贴回调链接"提示，不能再谎称自动跳回。
+  assert.match(flow.instructions, /粘贴回调链接/)
+  assert.match(flow.instructions, /华为账号二维码/)
+  assert.doesNotMatch(flow.instructions, /自动跳回 Magpie/)
   assert.deepEqual(await flow.callback("the-code"), { type: "success", code: "the-code" })
 })
 

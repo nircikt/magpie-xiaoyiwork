@@ -20,6 +20,18 @@ function flowOf() {
 export async function beginQrLogin({ signal } = {}) {
   const flow = await flowOf()({ signal })
   if (flow?.type === "failed") return flow
+  // 端口被占用时浏览器登录会退化成「粘贴回调链接」；此时必须保留原来的
+  // instructions，否则用户会被误导成"授权后自动跳回"，而根本没有本机回调服务。
+  const fallback = flow?.method === "code"
+  if (fallback) {
+    const base = String(flow.instructions ?? "").trim()
+    return {
+      ...flow,
+      instructions: base
+        ? `${base}\n\n扫码入口说明：授权页左侧就是华为账号二维码，用手机扫一扫确认；本机回调端口被占用，确认后请按提示粘贴回调链接。`
+        : QR_INSTRUCTIONS,
+    }
+  }
   return {
     ...flow,
     instructions: QR_INSTRUCTIONS,

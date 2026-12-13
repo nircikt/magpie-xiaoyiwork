@@ -57,7 +57,9 @@ function currentPeriodGrant(grants, now) {
     const expiry = expiryDateOf(record?.bizDescription)
     return expiry !== null && expiry.getTime() >= today.getTime()
   })
-  const chosen = latestByCreateTime(stillValid) ?? latestByCreateTime(grants)
+  // 没有本月发放时，只能认仍有效的历史发放；若发放记录都已过期，就返回 0，
+  // 不能用一条 2020 年的过期发放画进度条（会把余额误报成"已用 75%"）。
+  const chosen = latestByCreateTime(stillValid)
   return chosen ? roundPoints(chosen.change) : 0
 }
 

@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 
 import {
   createManager,
@@ -53,23 +54,24 @@ function setup({ list = [account()], billing, ledger, benefits, renew, login, qr
 }
 
 test("publicAccount：长数字打码、有效期状态与续期能力", () => {
-  const out = publicAccount({ id: "abc", auth: account() })
+  const out = publicAccount({ id: "abc", auth: account() }, NOW)
   assert.equal(out.id, "abc")
   assert.match(out.name, /200\*{4}5621/)
   assert.equal(out.status, "valid")
   assert.equal(out.renewable, true)
   assert.equal(out.expires, new Date(NOW + 86400_000).toISOString())
 
-  const expired = publicAccount({ id: "x", auth: account({ expires: NOW - 1 }) })
+  const expired = publicAccount({ id: "x", auth: account({ expires: NOW - 1 }) }, NOW)
   assert.equal(expired.status, "expired")
-  assert.equal(publicAccount({ id: "y", auth: account({ refresh: "" }) }).renewable, false)
-  assert.equal(publicAccount({ id: "z", auth: account({ expires: undefined }) }).expires, null)
+  assert.equal(publicAccount({ id: "y", auth: account({ refresh: "" }) }, NOW).renewable, false)
+  assert.equal(publicAccount({ id: "z", auth: account({ expires: undefined }) }, NOW).expires, null)
   assert.equal(JSON.stringify(out).includes("bc-1"), false, "公开账号不改出凭据")
 })
 
 test("parseAccountImport：接受常见字段名并归一", () => {
   const parsed = parseAccountImport(
     JSON.stringify({ businessCredential: "bc", uid: UID, deviceId: "dev", validTimeSec: Math.floor((Date.now() + 3600_000) / 1000), refreshToken: "rt" }),
+    NOW,
   )
   assert.equal(parsed.type, "oauth")
   assert.equal(parsed.access, "bc")
@@ -300,4 +302,151 @@ test("浏览器登录：auto 流程失败时状态为 failed 且不保存", asyn
   assert.equal(calls.set.length, 0)
   assert.equal(state.jobs.find((j) => j.id === job.id).url, undefined, "失败后不再暴露授权链接")
   manager.close()
+})
+
+test("publicAccount / parseAccountImport：拒绝超出 Date 合法范围的 expires", () => {
+  const out = publicAccount({ id: "x", auth: account({ expires: 1e100 }) }, NOW)
+  assert.equal(out.expires, null)
+  assert.equal(out.status, "expired")
+  assert.throws(
+    () => parseAccountImport({ access: "bc", uid: UID, deviceId: "dev", expires: 1e100 }, NOW),
+    /access、uid、deviceId、expires/,
+  )
+})
+
+test("state：version 从 package.json 动态读取", async () => {
+  const { manager } = setup()
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal((await manager.state()).version, pkg.version)
+})
+
+function pendingSetup(onBilling) {
+  const calls = { billing: 0 }
+  const manager = createManager({
+    client: { auth: { async set() {} } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async (creds) => {
+      calls.billing++
+      return onBilling(creds)
+    },
+    ledger: async () => [],
+    benefits: async () => [],
+    now: () => NOW,
+  })
+  return { manager, calls }
+}
+
+test("details：首调用方取消 → 可机器读 cancelled，不写缓存、不记 partial", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const { manager, calls } = pendingSetup(async (creds) => {
+    await gate
+    creds.signal?.throwIfAborted()
+    return { points: 200 }
+  })
+  const leader = new AbortController()
+  const follower = new AbortController()
+  const one = manager.details("acct1", { signal: leader.signal })
+  const two = manager.details("acct1", { signal: follower.signal })
+  await new Promise((r) => setTimeout(r, 10))
+  leader.abort()
+  release()
+  const a = await one
+  const b = await two
+  assert.equal(a.cancelled, true)
+  assert.equal(b.cancelled, true)
+  assert.match(a.reason, /取消/)
+  assert.equal(calls.billing, 1)
+  assert.equal((await manager.details("acct1")).usage.windows[0].balance, 200, "取消轮不得进入 60 秒缓存")
+  assert.equal(calls.billing, 2)
+  assert.equal((await manager.state()).history.length, 0, "取消不得记为 daily-check partial")
+})
+
+test("details：搭车方取消也进入合并 signal", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const { manager } = pendingSetup(async (creds) => {
+    await gate
+    creds.signal?.throwIfAborted()
+    return { points: 200 }
+  })
+  const leader = new AbortController()
+  const follower = new AbortController()
+  const one = manager.details("acct1", { signal: leader.signal })
+  const two = manager.details("acct1", { signal: follower.signal })
+  await new Promise((r) => setTimeout(r, 10))
+  follower.abort()
+  release()
+  assert.equal((await one).cancelled, true)
+  assert.equal((await two).cancelled, true)
+})
+
+test("save：新凭据作废在途任务，refresh:true 不搭旧 epoch", async () => {
+  let auth = account()
+  let release
+  const gate = new Promise((r) => { release = r })
+  const calls = { billing: 0 }
+  const manager = createManager({
+    client: { auth: { async set({ body }) { auth = body } } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth }],
+    billing: async (creds) => {
+      calls.billing++
+      if (creds.credential === "bc-1") await gate
+      return { points: creds.credential === "bc-1" ? 1 : 2 }
+    },
+    ledger: async () => [],
+    benefits: async () => [],
+    now: () => NOW,
+  })
+  const oldRead = manager.details("acct1")
+  await new Promise((r) => setTimeout(r, 10))
+  await manager.importJson(JSON.stringify(account({ access: "bc-2" })))
+  const freshRead = manager.details("acct1", { refresh: true })
+  release()
+  assert.equal((await oldRead).usage.windows[0].balance, 1)
+  assert.equal((await freshRead).usage.windows[0].balance, 2)
+  assert.equal(calls.billing, 2)
+})
+
+test("details：全失败且无历史时如实返回 null", async () => {
+  const manager = createManager({
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async () => { throw new Error("网络超时") },
+    ledger: async () => { throw new Error("网络超时") },
+    benefits: async () => { throw new Error("网络超时") },
+    now: () => NOW,
+  })
+  const out = await manager.details("acct1")
+  assert.equal(out.usage, null)
+  assert.equal(out.benefits, null)
+  assert.equal(out.stale, undefined)
+  assert.match(out.warnings.join(" "), /会员积分查询失败/)
+})
+
+test("details：本轮全失败时回落上次成功结果并注明读取时间", async () => {
+  let fail = false
+  const manager = createManager({
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async () => {
+      if (fail) throw new Error("网络超时")
+      return { points: 200, membershipName: "会员" }
+    },
+    ledger: async () => {
+      if (fail) throw new Error("网络超时")
+      return [{ change: 200, createTime: "2026-12-01 00:00" }]
+    },
+    benefits: async () => {
+      if (fail) throw new Error("网络超时")
+      return []
+    },
+    now: () => NOW,
+  })
+  const first = await manager.details("acct1")
+  assert.equal(first.usage.windows[0].limit, 200)
+  fail = true
+  const second = await manager.details("acct1", { refresh: true })
+  assert.equal(second.stale, true)
+  assert.equal(second.staleAt, new Date(NOW).toISOString())
+  assert.match(second.warnings.join(" "), /上次成功结果/)
+  assert.equal(second.usage.windows[0].limit, 200)
 })

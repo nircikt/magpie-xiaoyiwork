@@ -19,6 +19,7 @@ import { buildUsage, usageError } from "./src/usage.mjs"
 import { CODES, upstreamError, errorResponseOf } from "./src/errors.mjs"
 import { credentialOf, uidOf, deviceIdOf } from "./src/identity.mjs"
 import { withTimeout } from "./src/http.mjs"
+import { setFetch } from "./src/runtime.mjs"
 
 import { createManager } from "./src/manager.mjs"
 import { startPanelServer } from "./src/panel-server.mjs"
@@ -41,6 +42,74 @@ function usageErrorFrom(error) {
 const LOCAL_IDENTITY_TTL_MS = 5 * 60_000
 const LOCAL_IDENTITY_FAILURE_TTL_MS = 30_000
 const LOCAL_IDENTITY_FAILURE_LIMIT = 64
+
+const USAGE_TTL_MS = 60_000
+const USAGE_FAILURE_TTL_MS = 5_000
+const usageCache = new Map()
+const usageInflight = new Map()
+let nextUsageInstance = 0
+function usageKeyOf(instance, uid, credential) {
+  return `${instance}:${uid}:${credential.slice(-16)}`
+}
+
+async function readUsage({ auth, uid, key, opts, getAuth, localReaders }) {
+  const deviceId = deviceIdOf(auth)
+  const billingOf = (snapshot) =>
+    fetchBilling({
+      credential: credentialOf(snapshot, "access"),
+      uid: uidOf(snapshot),
+      deviceId: deviceIdOf(snapshot),
+      signal: opts?.signal,
+    })
+  let value
+  try {
+    const [billing, ledgerOutcome] = await Promise.allSettled([
+      billingOf(auth),
+      fetchPointLedger({
+        credential: credentialOf(auth, "access"),
+        uid,
+        deviceId,
+        signal: withTimeout(opts?.signal, LEDGER_TIMEOUT_MS),
+      }),
+    ])
+
+    const entitlement403 = (err) => Number(err?.upstreamStatus) === 403
+    let used = auth
+    let outcome = billing
+    if (
+      billing.status === "rejected" &&
+      Number(billing.reason?.status) === 401 &&
+      !entitlement403(billing.reason)
+    ) {
+      const fresher = await fresherCredential(
+        auth,
+        getAuth,
+        localReaders.readBusinessCredential,
+      )
+      if (fresher) {
+        used = fresher
+        outcome = (await Promise.allSettled([billingOf(fresher)]))[0]
+      }
+    }
+
+    if (outcome.status === "rejected") {
+      value = usageErrorFrom(outcome.reason)
+    } else {
+      const ledger = ledgerOutcome.status === "fulfilled" ? ledgerOutcome.value : null
+      value = buildUsage(outcome.value, {
+        accountId: used?.accountId ?? auth?.accountId,
+        ledger,
+      })
+    }
+  } catch (e) {
+    value = usageErrorFrom(e)
+  }
+  usageCache.set(key, {
+    until: Date.now() + (value?.error ? USAGE_FAILURE_TTL_MS : USAGE_TTL_MS),
+    value,
+  })
+  return value
+}
 
 const localUidOf = async (readers = READERS) => {
   for (const read of [readers?.readBusinessCredential, readers?.readAuthSession]) {
@@ -179,6 +248,9 @@ const defaultLocalIdentityStore = createLocalIdentityStore()
 const DEFAULT_MAX_CONCURRENCY = 4
 
 export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
+  // 宿主可注入 fetch（代理/沙箱/超时策略）；不注入就退回全局 fetch。
+  setFetch(options?.fetch)
+  const usageInstance = ++nextUsageInstance
   const asked = Number(options?.maxConcurrency)
   const maxConcurrency =
     Number.isInteger(asked) && asked > 0 ? Math.min(asked, 1000) : DEFAULT_MAX_CONCURRENCY
@@ -201,18 +273,28 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
 
   return {
     config: async (cfg) => {
-      cfg.provider ??= {}
-      const PROVIDER_WEBSITE = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).magpie.providers.xiaoyiwork.website
-      const own = cfg.provider[PROVIDER] ?? {}
-      cfg.provider[PROVIDER] = {
-        ...own,
-        name: own.name ?? PROVIDER_NAME,
-        npm: own.npm ?? SDK,
-        api: own.api ?? API_BASE,
-        models: { ...staticModelTable(), ...(own.models ?? {}) },
-        searches: own.searches ?? false,
-        website: own.website ?? PROVIDER_WEBSITE,
+      // 宿主偶尔会传非对象配置或冻结对象：静默降级，不让插件装配把整个宿主拖崩。
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg) || Object.isFrozen(cfg)) return cfg
+      if (cfg.provider !== undefined && (!cfg.provider || typeof cfg.provider !== "object" || Array.isArray(cfg.provider))) {
+        cfg.provider = {}
       }
+      cfg.provider ??= {}
+      try {
+        const PROVIDER_WEBSITE = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).magpie.providers.xiaoyiwork.website
+        const own = cfg.provider[PROVIDER] ?? {}
+        cfg.provider[PROVIDER] = {
+          ...own,
+          name: own.name ?? PROVIDER_NAME,
+          npm: own.npm ?? SDK,
+          api: own.api ?? API_BASE,
+          models: { ...staticModelTable(), ...(own.models ?? {}) },
+          searches: own.searches ?? false,
+          website: own.website ?? PROVIDER_WEBSITE,
+        }
+      } catch {
+        // package.json 读不到或 provider 不可写时，保持宿主原配置。
+      }
+      return cfg
     },
 
     auth: {
@@ -349,53 +431,21 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
         const uid = uidOf(auth)
         if (!credential || !uid) return usageError("小艺Work 未登录")
 
-        const deviceId = deviceIdOf(auth)
-        const billingOf = (snapshot) =>
-          fetchBilling({
-            credential: credentialOf(snapshot, "access"),
-            uid: uidOf(snapshot),
-            deviceId: deviceIdOf(snapshot),
-            signal: opts?.signal,
-          })
-        try {
-          const [billing, ledgerOutcome] = await Promise.allSettled([
-            billingOf(auth),
-            fetchPointLedger({
-              credential,
-              uid,
-              deviceId,
-              signal: withTimeout(opts?.signal, LEDGER_TIMEOUT_MS),
-            }),
-          ])
+        // 宿主会同时点额度卡片和工具，可能并发问同一个账号：成功结果缓存 60s、
+        // 失败缓存 5s，并对同一 key 单飞，避免 3 个调用者打出 6 个 POST。
+        const key = usageKeyOf(usageInstance, uid, credential)
+        const hit = usageCache.get(key)
+        if (hit && hit.until > Date.now()) return hit.value
+        if (hit && hit.value?.error) usageCache.delete(key)
 
-          const entitlement403 = (err) => Number(err?.upstreamStatus) === 403
-          let used = auth
-          let outcome = billing
-          if (
-            billing.status === "rejected" &&
-            Number(billing.reason?.status) === 401 &&
-            !entitlement403(billing.reason)
-          ) {
-            const fresher = await fresherCredential(
-              auth,
-              getAuth,
-              localReaders.readBusinessCredential,
-            )
-            if (fresher) {
-              used = fresher
-              outcome = (await Promise.allSettled([billingOf(fresher)]))[0]
-            }
-          }
+        const running = usageInflight.get(key)
+        if (running) return running
 
-          if (outcome.status === "rejected") {
-            return usageErrorFrom(outcome.reason)
-          }
-
-          const ledger = ledgerOutcome.status === "fulfilled" ? ledgerOutcome.value : null
-          return buildUsage(outcome.value, { accountId: used?.accountId ?? auth?.accountId, ledger })
-        } catch (e) {
-          return usageErrorFrom(e)
-        }
+        const task = readUsage({ auth, uid, key, opts, getAuth, localReaders }).finally(() => {
+          if (usageInflight.get(key) === task) usageInflight.delete(key)
+        })
+        usageInflight.set(key, task)
+        return task
       },
 
     },
@@ -404,17 +454,25 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
       status: {
         description: "查看小艺Work已连接账号、模型目录与每日签到状态；不返回凭据。",
         args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() { return JSON.stringify(await manager.state()) },
+        async execute() { return await manager.state() },
       },
       benefits: {
         description: "读取指定小艺Work账号的会员积分、活动权益包与积分流水。先用status获取账号id。",
         args: { type: "object", properties: { id: { type: "string", description: "status返回的账号id" } }, required: ["id"], additionalProperties: false },
-        async execute(args, ctx = {}) { return JSON.stringify(await manager.details(args.id, { signal: ctx.abort })) },
+        async execute(args = {}, ctx = {}) {
+          const id = String(args?.id ?? "").trim()
+          if (!id) throw new Error("invalid_arguments: 请先调用 status 拿到账号 id，并作为 id 传入")
+          return await manager.details(id, { signal: ctx.abort })
+        },
       },
       daily_check: {
         description: "回读小艺Work账号权益和签到状态。当前无已核验的每日领奖活动时返回inactive。",
         args: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
-        async execute(args, ctx = {}) { return JSON.stringify(await manager.check(args.id, { signal: ctx.abort })) },
+        async execute(args = {}, ctx = {}) {
+          const id = String(args?.id ?? "").trim()
+          if (!id) throw new Error("invalid_arguments: 请先调用 status 拿到账号 id，并作为 id 传入")
+          return await manager.check(id, { signal: ctx.abort })
+        },
       },
     },
 

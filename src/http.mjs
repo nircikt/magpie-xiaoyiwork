@@ -1,6 +1,7 @@
 
 import { API_TIMEOUT_MS, USER_AGENT } from "./config.mjs"
 import { ApiError, CODES, classifyNetworkError } from "./errors.mjs"
+import { getFetch } from "./runtime.mjs"
 
 export const QUOTA_HINT = /quota|balance|insufficient|余额|积分不足|点数不足|额度不足|权益不足/i
 const AUDIT_HINT = /audit|审核不通过|内容审核|安全审核|违规内容|敏感内容/i
@@ -129,8 +130,43 @@ export function withTimeout(signal, ms) {
   return signal ? AbortSignal.any([deadline, signal]) : deadline
 }
 
-async function readBody(res) {
-  const text = await res.text()
+const BODY_LIMIT = 4 * 1024 * 1024
+const ERROR_BODY_LIMIT = 64 * 1024
+const ERROR_BODY_TIMEOUT_MS = 2000
+
+async function readBounded(res, signal, { limit, timeoutMs } = {}) {
+  const cap = Number.isFinite(limit) && limit > 0 ? limit : BODY_LIMIT
+  if (!res?.body) return null
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  let done = false
+  const deadline = AbortSignal.timeout(timeoutMs ?? ERROR_BODY_TIMEOUT_MS)
+  const combined = signal ? AbortSignal.any([deadline, signal]) : deadline
+  const abortReader = () => {
+    try {
+      const promise = reader.cancel()
+      if (promise && typeof promise.catch === "function") promise.catch(() => {})
+    } catch {
+    }
+  }
+  combined.addEventListener("abort", abortReader, { once: true })
+  if (combined.aborted) abortReader()
+  try {
+    while (!done && text.length < cap) {
+      const chunk = await reader.read()
+      done = chunk.done === true
+      if (chunk.value) text += decoder.decode(chunk.value, { stream: true })
+    }
+    text += decoder.decode()
+  } catch {
+  } finally {
+    try {
+      combined.removeEventListener("abort", abortReader)
+    } catch {
+    }
+    if (!done) abortReader()
+  }
   if (!text) return null
   try {
     return JSON.parse(text)
@@ -160,14 +196,23 @@ export async function apiFetch(url, o = {}) {
   }
 
   try {
-    const res = await fetch(url, {
+    const res = await getFetch()(url, {
       method: String(method).toUpperCase(),
       headers,
       body,
       signal: withTimeout(signal, timeoutMs),
     })
-    const parsed = await readBody(res)
-    if (!res.ok) throw errorFromResponse(res.status, parsed)
+    if (!res.ok) {
+      const parsed = await readBounded(res, signal, {
+        limit: ERROR_BODY_LIMIT,
+        timeoutMs: ERROR_BODY_TIMEOUT_MS,
+      })
+      throw errorFromResponse(res.status, parsed)
+    }
+    const parsed = await readBounded(res, signal, {
+      limit: BODY_LIMIT,
+      timeoutMs: timeoutMs + ERROR_BODY_TIMEOUT_MS,
+    })
     return parsed
   } catch (e) {
     if (e instanceof ApiError) throw e

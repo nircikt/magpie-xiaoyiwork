@@ -868,6 +868,19 @@ test("缺 refreshToken / 凭据已过期 → session_expired（导入后没法�
   }
 })
 
+test("本机登录态缺有效期字段 → 直接拒绝，不产生'导入成功但续期必失败'的假成功", async () => {
+  for (const missing of [{ validTimeSec: 0 }, { createdAt: 0 }]) {
+    await assert.rejects(
+      () => importLocalAccount(stubReaders(entryFixture(missing), sessionFixture())),
+      (err) => {
+        assert.equal(err.code, "session_expired")
+        assert.match(err.message, /有效期/)
+        return true
+      },
+    )
+  }
+})
+
 test("读取器抛未预期错误 → 归一成 sign_in_required，并保留 cause（不静默吞）", async () => {
   const boom = new Error("reg.exe 不见了")
   await assert.rejects(

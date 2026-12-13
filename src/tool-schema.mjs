@@ -25,7 +25,11 @@ export function normalizeSchema(root) {
       if (Object.keys(siblings).length === 0) return target
       // 兄弟键留在顶层（$ref 同级的 description 等要能被模型看到），
       // 引用的目标放进 allOf：两者都要满足，且不覆盖任何一边的约束。
-      return { ...walk(siblings, stack, depth + 1), allOf: [target] }
+      const walked = walk(siblings, stack, depth + 1)
+      const siblingAllOf = Array.isArray(walked.allOf) ? walked.allOf : []
+      const rest = { ...walked }
+      delete rest.allOf
+      return { ...rest, allOf: [...siblingAllOf, target] }
     }
     const out = {}
     for (const [key, value] of Object.entries(node)) {

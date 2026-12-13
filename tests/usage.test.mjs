@@ -130,16 +130,14 @@ test("当前月没有发放 → 取「有效期至」仍未到期的上期发放
   assert.equal(usage.windows[0].display, "已用 100 / 300 点数")
 })
 
-test("上期发放全部过期 → 仍取 createTime 最新的一笔正数记录（不硬造 0 分母）", () => {
+test("上期发放全部过期 → 不再拿过期发放当分母，余额走展示窗口（不画进度条）", () => {
   const usage = buildUsage(freeSnapshot({ points: 50 }), {
     ledger: [
       grant(40, { when: lastMonth(1), description: "有效期至：2020/01/01" }),
-      grant(80, { when: lastMonth(5), description: "上个周期的体验版点数" }),
+      grant(80, { when: lastMonth(5), description: "有效期至：2020/02/01" }),
     ],
   })
-  assert.equal(usage.windows[0].limit, 80)
-  assert.equal(usage.windows[0].used, 37.5)
-  assert.equal(usage.windows[0].amount, 30)
+  assert.deepEqual(usage.windows, [{ name: "点数", unit: "点数", balance: 50 }])
 })
 
 test("余额 > 本期发放（购买 / 结余）→ limit 取余额，已用 0，绝不出现负数", () => {

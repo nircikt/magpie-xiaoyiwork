@@ -1,7 +1,7 @@
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 
-import { startPanelServer } from "../src/panel-server.mjs"
+import { startPanelServer, panelIdentity } from "../src/panel-server.mjs"
 
 const fakeManager = {
   closes: 0,
@@ -102,13 +102,35 @@ test("Host 头不匹配时拒绝，防 DNS rebinding", async () => {
   assert.equal(status, 403)
 })
 
-test("跨站 Origin 被拒绝；沙箱页面的 null Origin 允许并回显", async () => {
+test("跨站 Origin 与 null Origin 一律拒绝，且不回 ACAO", async () => {
   const token = tokenOf(await (await fetch(`${base}/`)).text())
-  const cross = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token, Origin: "https://evil.example" } })
-  assert.equal(cross.status, 403)
-  const nullOrigin = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token, Origin: "null" } })
-  assert.equal(nullOrigin.status, 200)
-  assert.equal(nullOrigin.headers.get("access-control-allow-origin"), "null")
+  for (const origin of ["https://evil.example", "null", "http://localhost:17356"]) {
+    const res = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token, Origin: origin } })
+    assert.equal(res.status, 403, `Origin ${origin} 必须拒绝`)
+    assert.equal(res.headers.get("access-control-allow-origin"), null)
+  }
+  const missing = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token } })
+  assert.equal(missing.status, 200, "同源顶文档无 Origin 必须可用")
+})
+
+test("页面令牌每页独立，旧页面仍可用", async () => {
+  const html1 = await (await fetch(`${base}/`)).text()
+  const html2 = await (await fetch(`${base}/`)).text()
+  const t1 = tokenOf(html1)
+  const t2 = tokenOf(html2)
+  assert.notEqual(t1, t2)
+  for (const token of [t1, t2]) {
+    const res = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token } })
+    assert.equal(res.status, 200)
+  }
+})
+
+test("页脚版本跟随 package.json", async () => {
+  const html = await (await fetch(`${base}/`)).text()
+  const pkg = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../package.json", import.meta.url), "utf8"))
+  const hit = /<span id="app-version">([^<]+)<\/span>/.exec(html)
+  assert.ok(hit, "页脚要有 #app-version")
+  assert.equal(hit[1], `v${pkg.version}`)
 })
 
 test("接口错误不回显上游细节与凭据", async () => {
@@ -168,13 +190,13 @@ test("登录入口：mode=qr 走扫码流程，缺省走浏览器流程", async 
   assert.deepEqual(fakeManager.loginModes.slice(-2), ["qr", "browser"])
 })
 
-test("多个宿主抢同一端口：占用者是本插件时复用，不报错也不重复绑定", async () => {
+test("多个宿主抢同一端口：同插件+同版本+同存储身份才复用", async () => {
   const { createServer } = await import("node:http")
-  // 模拟另一个 magpie 宿主已经把工作台绑在该端口上
+  const identity = await panelIdentity()
   const other = createServer((req, res) => {
     if (req.url === "/api/hello") {
       res.writeHead(200, { "content-type": "application/json" })
-      res.end(JSON.stringify({ plugin: "magpie-xiaoyiwork-unified", version: "test" }))
+      res.end(JSON.stringify(identity))
       return
     }
     res.writeHead(404).end()
@@ -188,8 +210,46 @@ test("多个宿主抢同一端口：占用者是本插件时复用，不报错�
     await reused.close()
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/hello`)).status, 200, "复用的句柄关闭不应停掉原实例")
   } finally {
+    other.closeAllConnections?.()
     await new Promise((resolve) => other.close(resolve))
   }
+})
+
+test("端口被同插件但版本/存储身份不符者占用：拒绝复用", async () => {
+  const { createServer } = await import("node:http")
+  const identity = await panelIdentity()
+  const other = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ ...identity, version: "0.0.0", storage: "alien" }))
+  })
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
+  const port = other.address().port
+  try {
+    await assert.rejects(() => startPanelServer({ manager: fakeManager, port }), (err) => err.code === "EADDRINUSE")
+  } finally {
+    other.closeAllConnections?.()
+    await new Promise((resolve) => other.close(resolve))
+  }
+})
+
+test("占用者退出后不再返回缓存的死 follower", async () => {
+  const { createServer } = await import("node:http")
+  const identity = await panelIdentity()
+  const other = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify(identity))
+  })
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
+  const port = other.address().port
+  const follower = await startPanelServer({ manager: fakeManager, port })
+  assert.equal(follower.reused, true)
+  other.closeAllConnections?.()
+  await new Promise((resolve) => other.close(resolve))
+  const fresh = await startPanelServer({ manager: fakeManager, port })
+  assert.notEqual(fresh, follower)
+  assert.equal(fresh.reused, false)
+  assert.equal((await fetch(`${fresh.address}/api/hello`)).status, 200)
+  await fresh.close()
 })
 
 test("端口被别的程序占用：明确报错，不冒充就绪", async () => {
