@@ -490,32 +490,6 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
 
     },
 
-    tool: {
-      status: {
-        description: "查看小艺Work已连接账号、模型目录与每日签到状态；不返回凭据。",
-        args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() { return await manager.state() },
-      },
-      benefits: {
-        description: "读取指定小艺Work账号的会员积分、活动权益包与积分流水。先用status获取账号id。",
-        args: { type: "object", properties: { id: { type: "string", description: "status返回的账号id" } }, required: ["id"], additionalProperties: false },
-        async execute(args = {}, ctx = {}) {
-          const id = String(args?.id ?? "").trim()
-          if (!id) throw new Error("invalid_arguments: 请先调用 status 拿到账号 id，并作为 id 传入")
-          return await manager.details(id, { signal: ctx.abort })
-        },
-      },
-      daily_check: {
-        description: "回读小艺Work账号权益和签到状态。当前无已核验的每日领奖活动时返回inactive。",
-        args: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
-        async execute(args = {}, ctx = {}) {
-          const id = String(args?.id ?? "").trim()
-          if (!id) throw new Error("invalid_arguments: 请先调用 status 拿到账号 id，并作为 id 传入")
-          return await manager.check(id, { signal: ctx.abort })
-        },
-      },
-    },
-
     provider: {
       id: PROVIDER,
 

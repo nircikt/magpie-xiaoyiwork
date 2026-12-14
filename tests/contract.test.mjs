@@ -52,17 +52,10 @@ test("auth.same：同 uid 视为同一账号，不同 uid false，缺 uid 交给
   assert.equal(hooks.auth.same({}, { uid: "2" }), undefined)
 })
 
-test("工具：status / benefits / daily_check 都有 schema 与 execute，描述不承诺未验证的领取", async () => {
+test("纯反代：不注册任何 MCP 工具（工具能力只在浏览器工作台里）", async () => {
   const hooks = await hooksOf()
-  assert.ok(hooks.tool && typeof hooks.tool === "object")
-  for (const name of ["status", "benefits", "daily_check"]) {
-    const tool = hooks.tool[name]
-    assert.ok(tool, `缺少工具 ${name}`)
-    assert.equal(typeof tool.execute, "function")
-    assert.equal(tool.args.type, "object")
-    assert.ok(tool.description.length > 4)
-  }
-  assert.match(hooks.tool.daily_check.description, /inactive/)
+  assert.equal(hooks.tool, undefined, "hooks.tool 必须不存在")
+  assert.equal("tool" in hooks, false, "不声明 tool 钩子，宿主就不会注入工具面")
 })
 
 test("插件清单：不注册侧边栏页面；provider 与工作台端口由插件自己管理", async () => {

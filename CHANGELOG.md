@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.0.8 — 2026-12-14
+
+### 精简：去掉 MCP 工具面，只留供应商反代
+
+- 删掉 `index.mjs` 的 `tool` 钩子（`status` / `benefits` / `daily_check` 三个只读工具）。宿主不再往每轮请求里注入这三份工具定义，智能体侧也不再出现 `magpie-xiaoyiwork-unifie_*` 工具。
+- 能力没有消失：账号摘要、会员积分、活动权益包、积分流水、每日检查都还在浏览器工作台（`http://127.0.0.1:17356`）里，`manager.state()` / `manager.details()` / `manager.check()` 与 `panel-server.mjs` 的 `/api/state`、`/api/details`、`/api/check` 一行未改。
+- `src/tool-schema.mjs` **保留**：它服务的是中继侧的客户端工具调用（`normalizeTools` 展开 `$defs`/`$ref`、工具名可逆编码、`tool_choice` 规整），与插件自己注册工具是两件事。
+- `auth.checkin` 仍返回 `inactive`（上游没有可核验的签到领奖接口），行为不变。
+- 自检：`scripts/check.mjs` 把 `tool` 从必备钩子列表里去掉，并新增反向断言「index.mjs 不声明 tool 钩子」；`tests/contract.test.mjs` 的工具有无测试改为断言 `hooks.tool === undefined`；`scripts/smoke.mjs` 同步去掉工具检查并断言 `hooks.tool` 为空。
+- README 删掉「给智能体的工具」表格，改为「不给智能体注册工具」，说明能力都在工作台。
+
 ## 1.0.7 — 2026-12-14
 
 - 中继：429 统一带 `retry-after`，402/403 不重试且保留登录态；错误码表归一；408/401 重试每次换 `x-magpie-req-id` / `x-hag-trace-id`。

@@ -23,7 +23,7 @@ const unsupported = await loader.fetch("https://hag-drcn.op.dbankcloud.com/celia
 if (unsupported.status !== 501) throw new Error("非聊天端点必须 501")
 
 if (typeof hooks.auth.checkin !== "function") throw new Error("缺少每日签到钩子")
-if (typeof hooks.tool?.status?.execute !== "function") throw new Error("缺少工作台工具")
+if (hooks.tool !== undefined) throw new Error("不该再注册 MCP 工具")
 void list
 
 console.log(
@@ -32,6 +32,5 @@ console.log(
     provider: provider.id,
     models: ids.length,
     checkin: (await hooks.auth.checkin(async () => ({}), { id: "xiaoyiwork" })).outcome,
-    tools: Object.keys(hooks.tool),
   }),
 )
