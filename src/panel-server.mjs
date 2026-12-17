@@ -178,6 +178,21 @@ async function listen(host, port, handler) {
   return server
 }
 
+async function portAvailable(host, port, handler) {
+  let server
+  try {
+    server = await listen(host, port, handler)
+    return true
+  } catch {
+    return false
+  } finally {
+    try {
+      server?.close()
+    } catch {
+    }
+  }
+}
+
 export async function startPanelServer({ manager, port = 17356, host = "127.0.0.1" } = {}) {
   if (host !== "127.0.0.1" && host !== "localhost") throw new Error("工作台仅监听本机环回地址")
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("工作台端口需要是 0–65535 的整数")
@@ -239,6 +254,17 @@ async function startPanel({ manager, port, host }) {
         handle.closed = true
         if (servers.get(handle.port) === handle) servers.delete(handle.port)
         continue
+      }
+      // 之前因端口冲突顺延到 fallback；默认端口释放后，下一次启动主动迁回。
+      if (
+        handle.port !== port &&
+        handle.requestedPort === port &&
+        !handle.reused &&
+        (await portAvailable(host, port, () => {}))
+      ) {
+        await handle.close({ keepManager: true }).catch(() => {})
+        if (servers.get(handle.port) === handle) servers.delete(handle.port)
+        break
       }
       return handle
     }
@@ -508,16 +534,18 @@ async function startPanel({ manager, port, host }) {
     closed: false,
     manager,
     server,
-    async close() {
+    async close({ keepManager = false } = {}) {
       if (handle.closing) return handle.closing
       handle.closing = (async () => {
         if (handle.closed) return
         handle.closed = true
         tokens.clear()
         if (servers.get(actualPort) === handle) servers.delete(actualPort)
-        try {
-          manager.close?.()
-        } catch {
+        if (!keepManager) {
+          try {
+            manager.close?.()
+          } catch {
+          }
         }
         for (const extra of extraServers) {
           extra.closeAllConnections?.()

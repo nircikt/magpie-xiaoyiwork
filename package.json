@@ -1,6 +1,6 @@
 {
   "name": "magpie-xiaoyiwork-unified",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "小艺Work 插件：模型对话、多账号工作台、积分与权益查看。",
   "type": "module",
   "main": "./index.mjs",

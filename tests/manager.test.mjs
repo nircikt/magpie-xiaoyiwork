@@ -1,6 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import {
   createManager,
@@ -532,6 +535,49 @@ test("refresh：截止时间到点返回 timeout，迟到成功仍落盘", async
   await new Promise((r) => setTimeout(r, 10))
   assert.equal(calls.renew, 1)
   assert.equal(calls.set, 1)
+})
+
+test("refresh：跨 manager/进程锁阻止同一 refresh_token 重复轮换", async () => {
+  const lockRoot = await mkdtemp(join(tmpdir(), "xyw-lock-"))
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let renews = 0
+  const make = () =>
+    createManager({
+      client: { auth: { async set() {} } },
+      accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+      billing: async () => ({ points: 1 }),
+      ledger: async () => [],
+      benefits: async () => [],
+      lockRoot,
+      refreshLockWaitMs: 20,
+      renew: async () => {
+        renews += 1
+        await gate
+        return { access: "bc-2", refresh: "rt-2", expires: NOW + 1000 }
+      },
+      now: () => NOW,
+    })
+  const firstManager = make()
+  const secondManager = make()
+  try {
+    const first = firstManager.refresh("acct1")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const second = await secondManager.refresh("acct1")
+    assert.equal(second.code, "refresh_in_flight")
+    assert.equal(second.do_not_retry, true)
+    assert.equal(renews, 1)
+    release()
+    await first
+    assert.deepEqual(await readdir(lockRoot), [])
+  } finally {
+    release()
+    firstManager.close()
+    secondManager.close()
+    await rm(lockRoot, { recursive: true, force: true })
+  }
 })
 
 test("refresh：明确的 401 判为 refresh_rejected 且 do_not_retry", async () => {

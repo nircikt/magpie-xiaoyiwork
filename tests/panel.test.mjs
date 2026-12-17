@@ -1,5 +1,6 @@
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
+import { createServer } from "node:http"
 
 import { startPanelServer, panelIdentity } from "../src/panel-server.mjs"
 
@@ -88,6 +89,27 @@ test("页面卸载主动释放令牌，不等 6 小时 TTL", async () => {
 
   const denied = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token } })
   assert.equal(denied.status, 403)
+})
+
+test("fallback 端口释放后，下一次启动自动迁回请求端口", async () => {
+  const blocker = createServer((_req, res) => res.end("busy"))
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve))
+  const requested = blocker.address().port
+  const manager = { ...fakeManager }
+  try {
+    const first = await startPanelServer({ manager, port: requested })
+    assert.notEqual(first.port, requested)
+
+    await new Promise((resolve) => blocker.close(resolve))
+    const second = await startPanelServer({ manager, port: requested })
+    assert.equal(second.port, requested)
+    await second.close()
+  } finally {
+    try {
+      blocker.close()
+    } catch {
+    }
+  }
 })
 
 test("工作台：嵌入型请求不给页面令牌，防远程 no-cors 灌满令牌池", async () => {

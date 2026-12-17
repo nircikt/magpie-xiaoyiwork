@@ -62,7 +62,7 @@ test("插件清单：不注册侧边栏页面；provider 与工作台端口由�
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-xiaoyiwork-unified")
   assert.equal(pkg.magpie.name, "小艺Work")
-  assert.equal(pkg.version, "1.0.11")
+  assert.equal(pkg.version, "1.0.12")
   assert.equal("options" in pkg.magpie, false, "不再暴露 workspaceDir 等文件工具选项")
   assert.equal("page" in pkg.magpie, false, "不再声明 magpie.page（侧边栏不出现工作台入口）")
   assert.equal(pkg.magpie.providers.xiaoyiwork.id, PROVIDER)

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
-import { readFile } from "node:fs/promises"
-import { homedir } from "node:os"
+import { mkdir, open, readFile, unlink } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { beginBrowserLogin } from "./browser-login.mjs"
@@ -56,7 +56,7 @@ export function parseAccountImport(input, nowMs = Date.now()) {
   if (!access || !uid || !deviceId || !validDateMs(expires) || expires <= nowMs) throw new Error("账号 JSON 需要有效的 access、uid、deviceId、expires（毫秒时间戳）")
   return { type: "oauth", access, uid, refresh: String(value.refresh || value.refreshToken || ""), expires, accountId: safeName(value), metadata: { deviceId, credentialCreatedAt: Number(value.metadata?.credentialCreatedAt || value.createdAt) || nowMs } }
 }
-export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, refreshTimeoutMs = 60_000, now = () => Date.now() } = {}) {
+export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, refreshTimeoutMs = 60_000, refreshLockWaitMs = 10_000, lockRoot = process.env.MAGPIE_XIAOYIWORK_LOCK_DIR || join(tmpdir(), "magpie-xiaoyiwork-refresh-locks"), now = () => Date.now() } = {}) {
   const cache = new Map(), pending = new Map(), epochs = new Map(), lastGood = new Map(), jobs = new Map(), history = []
   // 单飞任务自身也必须有上限，且每一轮带序号：被 refresh 顶掉的旧轮不许写缓存。
   const DETAILS_DEADLINE_MS = 45_000
@@ -64,6 +64,10 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     Number.isFinite(Number(refreshTimeoutMs)) && Number(refreshTimeoutMs) > 0
       ? Number(refreshTimeoutMs)
       : 60_000
+  const REFRESH_LOCK_WAIT_MS =
+    Number.isFinite(Number(refreshLockWaitMs)) && Number(refreshLockWaitMs) >= 0
+      ? Number(refreshLockWaitMs)
+      : 10_000
   const latestSeq = new Map()
   const refreshFlights = new Map()
   const refreshBlocked = new Map()
@@ -293,6 +297,69 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
       }),
     ])
   }
+  const pidAlive = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (error) {
+      return error?.code === "EPERM"
+    }
+  }
+  const lockPathOf = (claim) => join(lockRoot, `${digest(claim)}.lock`)
+  async function acquireRefreshLock(claim, signal) {
+    await mkdir(lockRoot, { recursive: true, mode: 0o700 })
+    const file = lockPathOf(claim)
+    const deadline = Date.now() + REFRESH_LOCK_WAIT_MS
+    for (;;) {
+      if (signal?.aborted) return { cancelled: true }
+      try {
+        const handle = await open(file, "wx", 0o600)
+        try {
+          await handle.writeFile(
+            JSON.stringify({ pid: process.pid, claim, at: Date.now() }),
+            "utf8",
+          )
+        } finally {
+          await handle.close()
+        }
+        return { file }
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error
+        let holder = null
+        try {
+          holder = JSON.parse(await readFile(file, "utf8"))
+        } catch {
+        }
+        const stale =
+          !holder ||
+          !pidAlive(Number(holder.pid)) ||
+          !Number.isFinite(Number(holder.at)) ||
+          Date.now() - Number(holder.at) > REFRESH_DEADLINE_MS * 2
+        if (stale) {
+          await unlink(file).catch(() => {})
+          continue
+        }
+        if (Date.now() >= deadline) return null
+        await new Promise((resolve) => {
+          let finished = false
+          const finish = () => {
+            if (finished) return
+            finished = true
+            clearTimeout(timer)
+            signal?.removeEventListener("abort", finish)
+            resolve()
+          }
+          const timer = setTimeout(finish, 100)
+          timer.unref?.()
+          signal?.addEventListener("abort", finish, { once: true })
+        })
+      }
+    }
+  }
+  async function releaseRefreshLock(lock) {
+    if (lock?.file) await unlink(lock.file).catch(() => {})
+  }
   async function refresh(id, options = {}) {
     const entry = await find(id)
     const token = String(entry.auth.refresh ?? "")
@@ -306,6 +373,25 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     if (blocked && blocked.until > now()) return blocked.value
     if (blocked) refreshBlocked.delete(claim)
     if (signal?.aborted) return refreshCancelled("refresh_cancelled", "续期请求已取消")
+
+    const crossLock = await acquireRefreshLock(claim, signal)
+    if (crossLock?.cancelled) return refreshCancelled("refresh_cancelled", "续期请求已取消")
+    if (!crossLock) {
+      return refreshCancelled(
+        "refresh_in_flight",
+        "另一个 Magpie 进程正在续期这个账号；请稍后刷新，不要重复点续期",
+      )
+    }
+    try {
+      const current = await find(id)
+      if (current.auth.access !== entry.auth.access) {
+        await releaseRefreshLock(crossLock)
+        return publicAccount(current, now())
+      }
+    } catch (error) {
+      await releaseRefreshLock(crossLock)
+      throw error
+    }
 
     const controller = new AbortController()
     const deadline = setTimeout(
@@ -370,6 +456,7 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
       } finally {
         clearTimeout(deadline)
         controller.signal.removeEventListener("abort", onControllerAbort)
+        await releaseRefreshLock(crossLock)
         // 只有真正发起轮换的这一轮能释放 claim；调用方先取消时仍保留到 renew 落地，
         // 避免同一实例马上拿旧 refresh_token 再转一次。
         if (refreshFlights.get(claim) === flight) refreshFlights.delete(claim)
