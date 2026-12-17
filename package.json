@@ -1,7 +1,7 @@
 {
   "name": "magpie-xiaoyiwork-unified",
-  "version": "1.0.9",
-  "description": "小艺Work 插件：模型对话、本机文件工具、多账号工作台、积分与权益查看。",
+  "version": "1.0.10",
+  "description": "小艺Work 插件：模型对话、多账号工作台、积分与权益查看。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -22,14 +22,6 @@
     "name": "小艺Work",
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232865e8'/%3E%3Cpath d='M17 18l15 15 15-15M17 46l15-15 15 15' fill='none' stroke='white' stroke-width='7' stroke-linecap='round'/%3E%3C/svg%3E",
     "providers": { "xiaoyiwork": { "id": "xiaoyiwork", "name": "小艺Work", "website": "https://xiaoyi.huawei.com" } },
-    "maxConcurrency": 4,
-    "options": {
-      "workspaceDir": {
-        "type": "string",
-        "title": "本机文件工具工作区",
-        "description": "文件工具允许访问的根目录；留空时使用 Magpie 插件进程的启动目录。",
-        "default": ""
-      }
-    }
+    "maxConcurrency": 4
   }
 }

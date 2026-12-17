@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.0.10 — 2026-12-18
+
+### 精简：移除全部本机工具桥
+
+- 删掉 `index.mjs` 的 `tool` 钩子，不再向智能体注册 `xiaoyiwork_list_files`、`xiaoyiwork_read_file`、`xiaoyiwork_create_file`、`xiaoyiwork_edit_file`。
+- 移除 `src/workspace-tools.mjs`、对应测试与 `workspaceDir` 插件选项；插件只保留供应商和工作台。
+- 保留上游原生工具调用的中继转换：请求侧 `tools` / `tool_choice` 规整、响应侧 `tool_calls` 聚合与工具名还原都属于模型协议适配，不执行本机工具。
+- 自检增加反向断言：`hooks.tool` 必须不存在、清单不得重新暴露 `workspaceDir`。
+
 ## 1.0.9 — 2026-12-16
 
 ### 修复：为智能体提供受限的工作区文件工具

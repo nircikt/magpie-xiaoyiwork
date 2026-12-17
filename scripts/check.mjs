@@ -62,7 +62,11 @@ const hooks = readFileSync(join(root, "index.mjs"), "utf8")
 for (const name of ["config", "auth", "provider"]) {
   ok(new RegExp(`\\b${name}:`).test(hooks), `index.mjs 暴露 ${name} 钩子`)
 }
-ok(/tool: createWorkspaceTools\(options\?\.workspaceDir\)/.test(hooks), "index.mjs 注册工作区文件工具")
+ok(!/\btool\s*:/.test(hooks), "index.mjs 不声明 tool 钩子")
+ok(!/createWorkspaceTools|workspace-tools/.test(hooks), "index.mjs 不引用工作区文件工具")
+ok(!pkg.magpie?.options?.workspaceDir, "package.json 不再暴露 workspaceDir 选项")
+ok(!entry.description.includes("文件工具"), "registry-entry 不再宣传文件工具")
+ok(!/工作区文件工具|workspaceDir/.test(readme), "README 不再宣传文件工具")
 ok(/checkin\(\)/.test(hooks), "index.mjs 声明每日签到钩子")
 ok(!/console\.log\(/.test(readFileSync(join(root, "src/manager.mjs"), "utf8")), "manager 不往 stdout 打日志")
 

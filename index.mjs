@@ -24,7 +24,6 @@ import { setFetch } from "./src/runtime.mjs"
 import { createManager } from "./src/manager.mjs"
 import { startPanelServer } from "./src/panel-server.mjs"
 import { dailyCheckin } from "./src/benefits.mjs"
-import { createWorkspaceTools } from "./src/workspace-tools.mjs"
 
 const LEDGER_TIMEOUT_MS = 4000
 
@@ -293,7 +292,6 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
   }
 
   return {
-    tool: createWorkspaceTools(options?.workspaceDir),
     config: async (cfg) => {
       // 宿主偶尔会传非对象配置或冻结对象：静默降级，不让插件装配把整个宿主拖崩。
       if (!cfg || typeof cfg !== "object" || Array.isArray(cfg) || Object.isFrozen(cfg)) return cfg

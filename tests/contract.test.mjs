@@ -52,27 +52,18 @@ test("auth.same：同 uid 视为同一账号，不同 uid false，缺 uid 交给
   assert.equal(hooks.auth.same({}, { uid: "2" }), undefined)
 })
 
-test("文件工具：注册受工作区限制的读写入口", async () => {
+test("不注册本机工具：hooks.tool 必须不存在", async () => {
   const hooks = await hooksOf()
-  assert.deepEqual(Object.keys(hooks.tool).sort(), [
-    "xiaoyiwork_create_file",
-    "xiaoyiwork_edit_file",
-    "xiaoyiwork_list_files",
-    "xiaoyiwork_read_file",
-  ])
-  for (const entry of Object.values(hooks.tool)) {
-    assert.equal(entry.args.type, "object")
-    assert.equal(entry.args.additionalProperties, false)
-    assert.equal(typeof entry.execute, "function")
-  }
+  assert.equal(hooks.tool, undefined, "hooks.tool 必须不存在")
+  assert.equal("tool" in hooks, false, "不声明 tool 钩子，宿主就不会注入本机工具面")
 })
 
 test("插件清单：不注册侧边栏页面；provider 与工作台端口由插件自己管理", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "magpie-xiaoyiwork-unified")
   assert.equal(pkg.magpie.name, "小艺Work")
-  assert.equal(pkg.version, "1.0.9")
-  assert.ok(pkg.magpie.options.workspaceDir)
+  assert.equal(pkg.version, "1.0.10")
+  assert.equal("options" in pkg.magpie, false, "不再暴露 workspaceDir 等文件工具选项")
   assert.equal("page" in pkg.magpie, false, "不再声明 magpie.page（侧边栏不出现工作台入口）")
   assert.equal(pkg.magpie.providers.xiaoyiwork.id, PROVIDER)
   for (const file of ["app.html", "app.js", "style.css", "icon.svg", "index.html"]) {

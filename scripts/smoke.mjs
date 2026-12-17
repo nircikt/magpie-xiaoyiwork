@@ -23,7 +23,7 @@ const unsupported = await loader.fetch("https://hag-drcn.op.dbankcloud.com/celia
 if (unsupported.status !== 501) throw new Error("非聊天端点必须 501")
 
 if (typeof hooks.auth.checkin !== "function") throw new Error("缺少每日签到钩子")
-if (!hooks.tool?.xiaoyiwork_read_file || !hooks.tool?.xiaoyiwork_edit_file) throw new Error("工作区文件工具未注册")
+if (hooks.tool !== undefined) throw new Error("不该注册任何本机工具")
 void list
 
 console.log(
