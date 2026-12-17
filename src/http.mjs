@@ -1,6 +1,8 @@
 
+import { Buffer } from "node:buffer"
+
 import { API_TIMEOUT_MS, USER_AGENT } from "./config.mjs"
-import { ApiError, CODES, classifyNetworkError } from "./errors.mjs"
+import { ApiError, CODES, classifyNetworkError, retryAfterSeconds } from "./errors.mjs"
 import { getFetch } from "./runtime.mjs"
 
 export const QUOTA_HINT = /quota|balance|insufficient|余额|积分不足|点数不足|额度不足|权益不足/i
@@ -30,10 +32,10 @@ function stringAt(body, path) {
   return typeof value === "string" && value.trim() ? value.trim() : ""
 }
 
-function messageFrom(body, keys) {
+function messageFrom(body, keys, maxText = 300) {
   for (const key of keys) {
     const said = stringAt(body, key)
-    if (said) return said
+    if (said) return said.slice(0, maxText)
   }
   return ""
 }
@@ -50,7 +52,7 @@ export function upstreamMessageOf(
     try {
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === "object") {
-        const said = messageFrom(parsed, keys)
+        const said = messageFrom(parsed, keys, maxText)
         if (said) return said
       }
     } catch {
@@ -58,7 +60,7 @@ export function upstreamMessageOf(
     return raw.slice(0, maxText) || fallback
   }
   if (typeof body !== "object") return fallback
-  return messageFrom(body, keys) || fallback
+  return messageFrom(body, keys, maxText) || fallback
 }
 
 function rawTextOf(body) {
@@ -79,7 +81,7 @@ function hostOf(url) {
   }
 }
 
-function errorFromResponse(status, body) {
+function errorFromResponse(status, body, headers = null) {
   const message = upstreamMessageOf(body, `小艺Work 网关返回 HTTP ${status}`)
   const raw = rawTextOf(body)
 
@@ -91,9 +93,11 @@ function errorFromResponse(status, body) {
   if (status === 402) return new ApiError(402, CODES.insufficientQuota, message, body)
   if (status === 429) {
     const quotaish = QUOTA_HINT.test(message) || QUOTA_HINT.test(raw)
-    return quotaish
+    const err = quotaish
       ? new ApiError(402, CODES.insufficientQuota, message, body)
       : new ApiError(429, CODES.rateLimited, message, body)
+    if (!quotaish) err.retryAfter = retryAfterSeconds(headers?.get?.("retry-after"))
+    return err
   }
   if (status === 400) {
     const blocked = AUDIT_HINT.test(message) || AUDIT_HINT.test(raw)
@@ -114,15 +118,23 @@ function errorFromResponse(status, body) {
 
 function networkError(e, { url, timeoutMs, aborted }) {
   const host = hostOf(url)
-  const { status, code, kind } = classifyNetworkError(e, { aborted, status: 0 })
+  const { status, code, kind } = classifyNetworkError(e, { aborted })
 
-  if (kind === "aborted") return new ApiError(status, code, `请求 ${host} 已被取消`, null)
-  if (kind === "timeout") {
-    return new ApiError(status, code, `请求 ${host} 超时：${timeoutMs} ms 内没有响应`, null)
-  }
-  const sysCode = String(e?.code ?? e?.cause?.code ?? "")
-  const name = String(e?.name ?? "")
-  return new ApiError(status, code, `连不上 ${host}：${sysCode || name || String(e?.message ?? e)}`, null)
+  const err =
+    kind === "aborted"
+      ? new ApiError(status, code, `请求 ${host} 已被取消`, null)
+      : kind === "timeout"
+        ? new ApiError(status, code, `请求 ${host} 超时：${timeoutMs} ms 内没有响应`, null)
+        : new ApiError(
+            status,
+            code,
+            `连不上 ${host}：${String(e?.code ?? e?.cause?.code ?? e?.name ?? e?.message ?? e)}`,
+            null,
+          )
+  // 保留上层可判别的失败类别与原始异常，避免取消/超时/断流被抹成同一种错误。
+  err.kind = kind
+  if (e !== undefined) err.cause = e
+  return err
 }
 
 export function withTimeout(signal, ms) {
@@ -134,40 +146,75 @@ const BODY_LIMIT = 4 * 1024 * 1024
 const ERROR_BODY_LIMIT = 64 * 1024
 const ERROR_BODY_TIMEOUT_MS = 2000
 
+function cancelReader(reader, reason) {
+  try {
+    const promise = reader.cancel(reason)
+    if (promise && typeof promise.then === "function") promise.then(() => {}, () => {})
+  } catch {
+  }
+}
+
+function abortFailure(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  return new DOMException("This operation was aborted", "AbortError")
+}
+
+function bodyTooLarge(limit) {
+  const err = new ApiError(
+    502,
+    CODES.upstreamError,
+    `上游响应体超过 ${limit} 字节上限，已停止读取`,
+    null,
+  )
+  err.kind = "body_too_large"
+  return err
+}
+
 async function readBounded(res, signal, { limit, timeoutMs } = {}) {
   const cap = Number.isFinite(limit) && limit > 0 ? limit : BODY_LIMIT
   if (!res?.body) return null
   const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let text = ""
+  const chunks = []
+  let total = 0
   let done = false
+  let released = false
   const deadline = AbortSignal.timeout(timeoutMs ?? ERROR_BODY_TIMEOUT_MS)
   const combined = signal ? AbortSignal.any([deadline, signal]) : deadline
-  const abortReader = () => {
-    try {
-      const promise = reader.cancel()
-      if (promise && typeof promise.catch === "function") promise.catch(() => {})
-    } catch {
-    }
+  const release = (reason) => {
+    if (released) return
+    released = true
+    cancelReader(reader, reason)
   }
-  combined.addEventListener("abort", abortReader, { once: true })
-  if (combined.aborted) abortReader()
+  const onAbort = () => release(combined.reason)
+  combined.addEventListener("abort", onAbort, { once: true })
+  if (combined.aborted) onAbort()
   try {
-    while (!done && text.length < cap) {
+    while (!done) {
+      if (combined.aborted) throw abortFailure(combined)
       const chunk = await reader.read()
+      // abort 期间 cancel 可能让 read 以 done=true 收口，这里必须以 abort 为准。
+      if (combined.aborted) throw abortFailure(combined)
       done = chunk.done === true
-      if (chunk.value) text += decoder.decode(chunk.value, { stream: true })
+      if (chunk.value?.byteLength) {
+        total += chunk.value.byteLength
+        if (total > cap) {
+          const err = bodyTooLarge(cap)
+          release(err)
+          throw err
+        }
+        chunks.push(chunk.value)
+      }
     }
-    text += decoder.decode()
-  } catch {
   } finally {
     try {
-      combined.removeEventListener("abort", abortReader)
+      combined.removeEventListener("abort", onAbort)
     } catch {
     }
-    if (!done) abortReader()
+    if (!done) release()
   }
-  if (!text) return null
+  if (total === 0) return null
+  const text = Buffer.concat(chunks, total).toString("utf8")
   try {
     return JSON.parse(text)
   } catch {
@@ -203,11 +250,19 @@ export async function apiFetch(url, o = {}) {
       signal: withTimeout(signal, timeoutMs),
     })
     if (!res.ok) {
-      const parsed = await readBounded(res, signal, {
-        limit: ERROR_BODY_LIMIT,
-        timeoutMs: ERROR_BODY_TIMEOUT_MS,
-      })
-      throw errorFromResponse(res.status, parsed)
+      let parsed = null
+      try {
+        parsed = await readBounded(res, signal, {
+          limit: ERROR_BODY_LIMIT,
+          timeoutMs: ERROR_BODY_TIMEOUT_MS,
+        })
+      } catch (e) {
+        // 错误体读不完不能把真实的 429/403 状态码改写成 504；
+        // 调用方主动取消仍必须保真为 499。
+        if (signal?.aborted) throw e
+        parsed = ""
+      }
+      throw errorFromResponse(res.status, parsed, res.headers)
     }
     const parsed = await readBounded(res, signal, {
       limit: BODY_LIMIT,

@@ -23,14 +23,20 @@ import { readBusinessCredential } from "./client-store.mjs"
 import { credentialOf, uidOf, deviceIdOf, derivedDeviceId } from "./identity.mjs"
 import { QUOTA_HINT, upstreamMessageOf } from "./http.mjs"
 import { getFetch } from "./runtime.mjs"
+import { mergeUsage, normalizeUsage } from "./usage.mjs"
+import {
+  assertCarryBound,
+  malformedFrameError,
+  parseSseChunk,
+  takeFrames,
+} from "./sse.mjs"
 
 const encoder = new TextEncoder()
 
-const TIMEOUT_RETRY_LIMIT = 4
-const TIMEOUT_RETRY_BACKOFF_MS = [400, 800, 1600]
-
 // 连接/首帧预算：响应头到手即 clearTimeout，body 阶段交给空闲看门狗（C3/T21）。
 const CONNECT_TIMEOUT_MS = CHAT_TIMEOUT_MS
+// 200 响应头之后必须尽快看到第一个完整 SSE 事件；不能靠正文 idle 兜底。
+export const FIRST_FRAME_TIMEOUT_MS = 45_000
 // body 空闲上限：只有真实正文/推理/工具调用/usage 才续期，纯 keepalive 不续期（C4/AL5）。
 export const BODY_IDLE_MS = 45_000
 // finish_reason 之后等 [DONE]（含 usage 尾帧）的短窗口。
@@ -70,6 +76,7 @@ const MODEL_CODE_HINT = /model_not_found|model_unavailable|no_such_model|model_n
 const QUOTA_CODE_HINT = /quota|balance|insufficient|point|credit|exhaust|欠费|余额|额度|点数|积分/i
 const RATE_CODE_HINT = /rate|limit|frequen|too_many|throttl|限流|频率/i
 const SERVER_CODE_HINT = /server_error|internal|busy|overload|unavailable|timeout|crowd|拥挤|稍后|繁忙/i
+const AUDIT_HINT = /audit|审核不通过|内容审核|安全审核|违规内容|敏感内容/i
 
 // 上游业务码里可以直接读成 HTTP 语义的那几个。
 const BUSINESS_CODE_TABLE = new Map([
@@ -114,7 +121,10 @@ export function mapUpstreamError(status, body, headers) {
     return { status: 402, code: CODES.insufficientQuota, message, signIn: "kept" }
   }
   if (code === 403) {
-    // U6：账号级能力 403 不是欠费也不是掉登录，别把纯文本请求连坐。
+    // 模型级 403 只搁置该模型；账号级能力 403 才做 1 秒短 rest。
+    if (MODEL_CODE_HINT.test(message) || /model|模型/i.test(message)) {
+      return { status: 403, code: CODES.modelNotFound, message }
+    }
     return { status: 429, code: CODES.rateLimited, message, retryAfter: 1 }
   }
   if (code === 404) return { status: 404, code: CODES.modelNotFound, message }
@@ -134,7 +144,11 @@ export function mapUpstreamError(status, body, headers) {
       retryAfter: retryAfterSeconds(headers?.get?.("retry-after")),
     }
   }
-  if (code === 400) return { status: 400, code: CODES.invalidRequest, message }
+  if (code === 400) {
+    return AUDIT_HINT.test(message)
+      ? { status: 400, code: CODES.auditBlocked, message, signIn: "kept" }
+      : { status: 400, code: CODES.invalidRequest, message }
+  }
   if (code === 504) return { status: 504, code: CODES.upstreamTimeout, message }
   if (code >= 500) return { status: 503, code: CODES.upstreamUnavailable, message }
   return { status: 502, code: CODES.upstreamError, message }
@@ -212,43 +226,6 @@ function errorFrame(mapped) {
 }
 
 
-// O5：上游没说就不补零。只有 total_tokens 时不能反推 prompt/completion 为 0，
-// 否则 usage.jsonl 会把「未知」记成「0 token」，计费与路由都被污染。
-function finiteFrom(...values) {
-  for (const value of values) {
-    if (value === null || value === undefined || value === "") continue
-    const n = Number(value)
-    if (Number.isFinite(n)) return n
-  }
-  return null
-}
-
-export function normalizeUsage(usage) {
-  if (!usage || typeof usage !== "object" || !Object.keys(usage).length) return null
-  const prompt = finiteFrom(usage.prompt_tokens, usage.input_tokens)
-  const completion = finiteFrom(usage.completion_tokens, usage.output_tokens)
-  let total = finiteFrom(usage.total_tokens)
-  if (total === null && prompt !== null && completion !== null) total = prompt + completion
-
-  const out = {}
-  if (prompt !== null) out.prompt_tokens = prompt
-  if (completion !== null) out.completion_tokens = completion
-  if (total !== null) out.total_tokens = total
-  if (!Object.keys(out).length) return null
-
-  const details = usage.prompt_tokens_details
-  if (details && typeof details === "object") {
-    const cached = finiteFrom(details.cached_tokens)
-    if (cached !== null) out.prompt_tokens_details = { cached_tokens: cached }
-  }
-  const completionDetails = usage.completion_tokens_details
-  if (completionDetails && typeof completionDetails === "object") {
-    const reasoning = finiteFrom(completionDetails.reasoning_tokens)
-    if (reasoning !== null) out.completion_tokens_details = { reasoning_tokens: reasoning }
-  }
-  return out
-}
-
 function vendorDeltaOf(deltaIn) {
   const pick = (primary, legacy) => {
     if (typeof deltaIn?.[primary] === "string") return deltaIn[primary]
@@ -300,16 +277,19 @@ function chunkIdOf(json) {
 export function translateFrame(json, model, state = {}) {
   const id = state.id || chunkIdOf(json)
   const created = Number.isFinite(state.created) ? state.created : Math.floor(Date.now() / 1000)
-  let sentRole = state.sentRole === true
+  const sentRoles =
+    state.sentRoles instanceof Set
+      ? state.sentRoles
+      : new Set(state.sentRole === true ? [0] : [])
 
   const frameError = frameErrorOf(json)
   if (frameError) {
-    return { id, created, sentRole, chunks: [], usage: null, error: frameError }
+    return { id, created, sentRoles, chunks: [], usage: null, error: frameError }
   }
 
   const usage = normalizeUsage(json?.usage)
   const choices = Array.isArray(json?.choices) ? json.choices : []
-  if (!choices.length) return { id, created, sentRole, chunks: [], usage, error: null }
+  if (!choices.length) return { id, created, sentRoles, chunks: [], usage, error: null }
 
   const chunks = []
   for (const [position, choice] of choices.entries()) {
@@ -325,9 +305,9 @@ export function translateFrame(json, model, state = {}) {
     if (!meaningful && !finishReason) continue
 
     const delta = {}
-    if (meaningful && !sentRole) {
+    if (meaningful && !sentRoles.has(index)) {
       delta.role = typeof deltaIn.role === "string" && deltaIn.role ? deltaIn.role : "assistant"
-      sentRole = true
+      sentRoles.add(index)
     }
     if (reasoning !== "") delta.reasoning_content = reasoning
     if (content !== "") delta.content = content
@@ -342,68 +322,7 @@ export function translateFrame(json, model, state = {}) {
       choices: [{ index, delta, finish_reason: finishReason }],
     })
   }
-  return { id, created, sentRole, chunks, usage, error: null }
-}
-
-const normalizeBreaks = (text) => String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
-
-function parseFrameBlock(raw, baseId = null) {
-  const frames = []
-  let id = baseId
-  let dataLines = []
-  const flush = () => {
-    if (!dataLines.length) return
-    const data = dataLines.join("\n").trim()
-    dataLines = []
-    if (!data) return
-    let json = null
-    if (data !== "[DONE]") {
-      try {
-        json = JSON.parse(data)
-      } catch {
-        json = null
-      }
-    }
-    frames.push({ id, data, json })
-  }
-  for (const line of raw.split("\n")) {
-    if (line.startsWith("id:")) {
-      flush()
-      const n = Number(line.slice(3).trim())
-      if (Number.isFinite(n)) id = n
-      continue
-    }
-    if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trim())
-      continue
-    }
-    // SSE 规范：空行或任何非 data 字段都结束当前 data 块。
-    flush()
-  }
-  flush()
-  return frames
-}
-
-export function parseSseChunk(text) {
-  const frames = []
-  for (const raw of normalizeBreaks(text).split("\n\n")) {
-    if (!raw.trim()) continue
-    frames.push(...parseFrameBlock(raw))
-  }
-  return frames
-}
-
-function takeFrames(buffer) {
-  const frames = []
-  let rest = normalizeBreaks(buffer)
-  let at = rest.indexOf("\n\n")
-  while (at >= 0) {
-    const raw = rest.slice(0, at)
-    rest = rest.slice(at + 2)
-    if (raw.trim()) frames.push(...parseFrameBlock(raw))
-    at = rest.indexOf("\n\n")
-  }
-  return { frames, rest }
+  return { id, created, sentRoles, chunks, usage, error: null }
 }
 
 function frameJson(frame) {
@@ -414,6 +333,7 @@ export function aggregate(frames, decode) {
   let id = ""
   let model = ""
   let usage = null
+  let doneSeen = false
   const slots = new Map()
 
   const slotOf = (index) => {
@@ -426,6 +346,11 @@ export function aggregate(frames, decode) {
   }
 
   for (const frame of frames ?? []) {
+    if (String(frame?.data ?? "").trim() === "[DONE]") {
+      doneSeen = true
+      continue
+    }
+    if (frame?.parseError) throw malformedFrameError(frame)
     const json = frameJson(frame)
     if (!json || typeof json !== "object") continue
     const frameError = frameErrorOf(json)
@@ -434,7 +359,7 @@ export function aggregate(frames, decode) {
     if (!id && typeof json.id === "string" && !json.id.startsWith("null-")) id = json.id
     if (!model && typeof json.model === "string") model = json.model
     const nextUsage = normalizeUsage(json.usage)
-    if (nextUsage) usage = nextUsage
+    usage = mergeUsage(usage, nextUsage)
 
     const choices = Array.isArray(json.choices) ? json.choices : []
     for (const [position, choice] of choices.entries()) {
@@ -474,9 +399,17 @@ export function aggregate(frames, decode) {
 
   const ordered = [...slots.values()].sort((a, b) => a.index - b.index)
   if (!ordered.every((slot) => slot.sawFinish)) {
-    throw upstreamError("小艺Work 上游流在 finish_reason 之前结束（响应被截断）", 504, {
-      code: CODES.upstreamTimeout,
-    })
+    if (!doneSeen) {
+      throw upstreamError("小艺Work 上游流在 finish_reason 之前结束（响应被截断）", 504, {
+        code: CODES.upstreamTimeout,
+      })
+    }
+    for (const slot of ordered) {
+      if (!slot.sawFinish) {
+        slot.finishReason = "stop"
+        slot.sawFinish = true
+      }
+    }
   }
 
   const callsOf = (slot) =>
@@ -517,43 +450,91 @@ export function aggregate(frames, decode) {
   }
 }
 
-const SSE_CARRY_LIMIT = 1024 * 1024
-
-function assertCarryBound(buffer) {
-  if (String(buffer ?? "").length <= SSE_CARRY_LIMIT) return
-  throw upstreamError("上游 SSE 事件超过 1MiB 仍未结束（已中止，避免无限缓冲）", 502, {
-    code: CODES.upstreamError,
-  })
-}
-
-async function peekFirstFrame(response) {
+async function peekFirstFrame(
+  response,
+  { signal, timeoutMs = FIRST_FRAME_TIMEOUT_MS } = {},
+) {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   const initial = []
   let buffer = ""
+  let timer = null
+  let onAbort = null
+  const deadlineAt = Date.now() + timeoutMs
 
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) {
-      buffer += decoder.decode()
-      const tail = buffer.trim()
-      if (tail) initial.push(...parseSseChunk(tail))
-      return { reader, initial, buffer: "", done: true, decoder }
-    }
-    buffer += decoder.decode(value, { stream: true })
-    const taken = takeFrames(buffer)
-    buffer = taken.rest
-    initial.push(...taken.frames)
-    if (initial.length) return { reader, initial, buffer, done: false, decoder }
+  const cancel = () => {
     try {
-      assertCarryBound(buffer)
-    } catch (e) {
-      try {
-        reader.cancel().catch(() => {})
-      } catch {
-      }
-      throw e
+      const promise = reader.cancel()
+      if (promise && typeof promise.catch === "function") promise.catch(() => {})
+    } catch {
     }
+  }
+
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        cancel()
+        throw upstreamError("请求已被调用方取消", 499, { code: CODES.aborted })
+      }
+      assertCarryBound(buffer)
+
+      const waiters = [
+        reader.read().then((value) => ({ value })),
+        new Promise((resolve) => {
+          const remaining = Math.max(0, deadlineAt - Date.now())
+          timer = setTimeout(() => resolve({ timeout: true }), remaining)
+          timer.unref?.()
+        }),
+      ]
+      if (signal) {
+        waiters.push(
+          new Promise((resolve) => {
+            onAbort = () => resolve({ aborted: true })
+            signal.addEventListener("abort", onAbort, { once: true })
+          }),
+        )
+      }
+
+      const next = await Promise.race(waiters)
+      clearTimeout(timer)
+      timer = null
+      if (onAbort) {
+        signal?.removeEventListener?.("abort", onAbort)
+        onAbort = null
+      }
+
+      if (next?.aborted) {
+        cancel()
+        throw upstreamError("请求已被调用方取消", 499, { code: CODES.aborted })
+      }
+      if (next?.timeout) {
+        cancel()
+        throw upstreamError(
+          `小艺Work 上游在 ${timeoutMs}ms 内没有返回任何 SSE 帧`,
+          504,
+          { code: CODES.upstreamTimeout },
+        )
+      }
+
+      const { value, done } = next.value
+      if (done) {
+        buffer += decoder.decode()
+        const tail = buffer.trim()
+        if (tail) initial.push(...parseSseChunk(tail))
+        return { reader, initial, buffer: "", done: true, decoder }
+      }
+      buffer += decoder.decode(value, { stream: true })
+      const taken = takeFrames(buffer)
+      buffer = taken.rest
+      initial.push(...taken.frames)
+      if (initial.length) return { reader, initial, buffer, done: false, decoder }
+    }
+  } catch (error) {
+    cancel()
+    throw error
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener?.("abort", onAbort)
   }
 }
 
@@ -567,11 +548,14 @@ function translateStream({
   decoder = new TextDecoder(),
   signal,
   decode,
+  idleMs = BODY_IDLE_MS,
+  drainMs = FINISH_DRAIN_MS,
+  expectedChoices = 1,
 }) {
   let state = {
     id: id || "",
     created: Number.isFinite(created) ? created : Math.floor(Date.now() / 1000),
-    sentRole: false,
+    sentRoles: new Set(),
     decode,
   }
   const queue = []
@@ -579,14 +563,16 @@ function translateStream({
   let rest = buffer || ""
   let readerDone = false
   let finished = false
-  let finishSeen = false
   let lastUsage = null
   let sawPayload = false
   let doneFrameSeen = false
   const pendingToolCalls = new Map()
-  let roleSent = false
+  const emittedRoles = new Set()
+  const knownChoices = new Set()
+  const finishReasons = new Map()
 
   const enqueue = (text) => queue.push(text)
+  const emitChunk = (chunk) => enqueue(`data: ${JSON.stringify(chunk)}\n\n`)
   const stopReader = (reason) => {
     try {
       const promise = reader.cancel(reason)
@@ -605,6 +591,7 @@ function translateStream({
       clearTimeout(idleTimer)
       idleTimer = null
     }
+    idleResolve = null
   }
   const clearDrain = () => {
     if (drainTimer) {
@@ -620,7 +607,7 @@ function translateStream({
       const fire = idleResolve
       idleResolve = null
       fire?.()
-    }, BODY_IDLE_MS)
+    }, idleMs)
     idleTimer.unref?.()
   }
   const armDrain = () => {
@@ -630,7 +617,7 @@ function translateStream({
     drainTimer = setTimeout(() => {
       drainTimer = null
       finalize()
-    }, FINISH_DRAIN_MS)
+    }, drainMs)
     drainTimer.unref?.()
   }
 
@@ -660,31 +647,50 @@ function translateStream({
     else signal.addEventListener("abort", onAbort, { once: true })
   }
 
-  const flushToolCalls = () => {
-    if (!pendingToolCalls.size) return
-    const calls = [...pendingToolCalls.entries()]
-      .sort((a, b) => a[0] - b[0])
+  const flushToolCalls = (choiceIndex) => {
+    const selected = [...pendingToolCalls.entries()]
+      .filter(([, call]) => call.choiceIndex === choiceIndex)
+      .sort((a, b) => a[1].index - b[1].index)
+    for (const [key] of selected) pendingToolCalls.delete(key)
+    const calls = selected
       .filter(([, call]) => Boolean(String(call.name ?? "").trim()))
-      .map(([index, call]) => ({
-        index,
+      .map(([, call]) => ({
+        index: call.index,
         id: call.id,
         type: "function",
         function: { name: call.name, arguments: call.args || "{}" },
       }))
-    pendingToolCalls.clear()
     if (!calls.length) return
     sawPayload = true
-    const delta = { ...(roleSent ? {} : { role: "assistant" }), tool_calls: calls }
-    roleSent = true
-    enqueue(
-      `data: ${JSON.stringify({
-        id: state.id,
-        object: "chat.completion.chunk",
-        created: state.created,
-        model: String(model ?? ""),
-        choices: [{ index: 0, delta, finish_reason: null }],
-      })}\n\n`,
-    )
+    const delta = { ...(emittedRoles.has(choiceIndex) ? {} : { role: "assistant" }), tool_calls: calls }
+    emittedRoles.add(choiceIndex)
+    emitChunk({
+      id: state.id,
+      object: "chat.completion.chunk",
+      created: state.created,
+      model: String(model ?? ""),
+      choices: [{ index: choiceIndex, delta, finish_reason: null }],
+    })
+  }
+
+  const flushAllToolCalls = () => {
+    const choices = new Set([...pendingToolCalls.values()].map((call) => call.choiceIndex))
+    for (const choiceIndex of [...choices].sort((a, b) => a - b)) flushToolCalls(choiceIndex)
+  }
+
+  const armDrainWhenAllFinished = () => {
+    if (!knownChoices.size) return
+    if (knownChoices.size < expectedChoices) {
+      clearDrain()
+      return
+    }
+    for (const choiceIndex of knownChoices) {
+      if (!finishReasons.has(choiceIndex)) {
+        clearDrain()
+        return
+      }
+    }
+    armDrain()
   }
 
   const processFrame = (frame) => {
@@ -695,11 +701,20 @@ function translateStream({
       stopReader()
       return
     }
+    if (frame?.parseError) {
+      enqueue(errorFrame({ status: 502, code: CODES.upstreamError, message: malformedFrameError(frame).message }))
+      finished = true
+      clearIdle()
+      clearDrain()
+      stopReader()
+      detach()
+      return
+    }
     const json = frameJson(frame)
     if (!json) return
     const out = translateFrame(json, model, state)
-    state = { id: out.id, created: out.created, sentRole: out.sentRole, decode }
-    if (out.usage) lastUsage = out.usage
+    state = { id: out.id, created: out.created, sentRoles: out.sentRoles, decode }
+    lastUsage = mergeUsage(lastUsage, out.usage)
     if (out.error) {
       enqueue(errorFrame(out.error))
       finished = true
@@ -709,47 +724,64 @@ function translateStream({
       detach()
       return
     }
+    let progress = Boolean(out.usage)
     for (const chunk of out.chunks) {
       const choice = chunk.choices?.[0]
       const delta = choice?.delta ?? {}
-      if (choice?.finish_reason) finishSeen = true
+      const choiceIndex = Number.isInteger(choice?.index) ? choice.index : 0
+      const newChoice = !knownChoices.has(choiceIndex)
+      knownChoices.add(choiceIndex)
+      if (newChoice && !choice?.finish_reason) clearDrain()
+      if (choice?.finish_reason) finishReasons.set(choiceIndex, choice.finish_reason)
+      else if (finishReasons.has(choiceIndex)) clearDrain()
 
       if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+        progress = true
         for (const call of delta.tool_calls) {
-          const prev = pendingToolCalls.get(call.index) ?? { id: "", name: "", args: "" }
+          const callIndex = Number.isInteger(call.index) ? call.index : 0
+          const key = `${choiceIndex}:${callIndex}`
+          const prev =
+            pendingToolCalls.get(key) ??
+            { choiceIndex, index: callIndex, id: "", name: "", args: "" }
           if (call.id) prev.id = prev.id || call.id
           const name = call.function?.name ?? ""
           if (name) prev.name = prev.name || name
           prev.args += call.function?.arguments ?? ""
-          pendingToolCalls.set(call.index, prev)
+          pendingToolCalls.set(key, prev)
         }
         delete delta.tool_calls
         if (!choice?.finish_reason && !delta.content && !delta.reasoning_content) {
-          if (!roleSent) state = { ...state, sentRole: false }
+          if (delta.role) state.sentRoles.delete(choiceIndex)
           continue
         }
       }
 
-      if (choice?.finish_reason) flushToolCalls()
-      if (delta.role) roleSent = true
-      if (delta.content) sawPayload = true
-      if (delta.reasoning_content) sawPayload = true
+      if (choice?.finish_reason) flushToolCalls(choiceIndex)
+      const roleAlreadySent = emittedRoles.has(choiceIndex)
+      if (delta.role) emittedRoles.add(choiceIndex)
+      if (choice?.finish_reason && roleAlreadySent) delete delta.role
+      if (delta.content || delta.reasoning_content) {
+        sawPayload = true
+        progress = true
+      }
+      if (choice?.finish_reason) progress = true
       if (!choice?.finish_reason && Object.keys(delta).length === 0) continue
-      enqueue(`data: ${JSON.stringify(chunk)}\n\n`)
+      emitChunk(chunk)
     }
-    // finish 之后不立刻收流：上游常把 usage 放在 finish 之后，继续 drain 到 [DONE]/EOF。
-    if (finishSeen && !finished) armDrain()
+    if (finishReasons.size) armDrainWhenAllFinished()
+    return progress
   }
 
   const finalize = () => {
     if (finished) return
     clearIdle()
     clearDrain()
+    flushAllToolCalls()
 
     if (!sawPayload) {
       // AG1/AD12：没有任何正文与可用工具调用时，不能发 [DONE] 冒充成功。
       enqueue(
-        finishSeen || doneFrameSeen
+        finishReasons.size || doneFrameSeen
           ? errorFrame({
               status: 502,
               code: CODES.upstreamError,
@@ -767,42 +799,41 @@ function translateStream({
       return
     }
 
-    // AG2：只有 [DONE] 是权威收口信号，缺 finish_reason 时按 stop 补齐；
-    // EOF 而没有 [DONE] 仍按截断报 504（否则半天截断会被当成完整回答）。
-    if (!finishSeen && doneFrameSeen) {
-      enqueue(
-        `data: ${JSON.stringify({
+    const missingFinish = [...knownChoices].filter((choiceIndex) => !finishReasons.has(choiceIndex))
+    if (missingFinish.length) {
+      if (!doneFrameSeen) {
+        enqueue(
+          errorFrame({
+            status: 504,
+            code: CODES.upstreamTimeout,
+            message: "小艺Work 上游流在 finish_reason 之前结束（响应被截断）",
+          }),
+        )
+        finished = true
+        stopReader()
+        detach()
+        return
+      }
+      for (const choiceIndex of missingFinish.sort((a, b) => a - b)) {
+        finishReasons.set(choiceIndex, "stop")
+        emitChunk({
           id: state.id,
           object: "chat.completion.chunk",
           created: state.created,
           model: String(model ?? ""),
-          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-        })}\n\n`,
-      )
-    } else if (!finishSeen) {
-      enqueue(
-        errorFrame({
-          status: 504,
-          code: CODES.upstreamTimeout,
-          message: "小艺Work 上游流在 finish_reason 之前结束（响应被截断）",
-        }),
-      )
-      finished = true
-      stopReader()
-      detach()
-      return
+          choices: [{ index: choiceIndex, delta: {}, finish_reason: "stop" }],
+        })
+      }
     }
     if (lastUsage) {
-      enqueue(
-        `data: ${JSON.stringify({
-          id: state.id,
-          object: "chat.completion.chunk",
-          created: state.created,
-          model: String(model ?? ""),
-          choices: [],
-          usage: lastUsage,
-        })}\n\n`,
-      )
+      emitChunk({
+        id: state.id,
+        object: "chat.completion.chunk",
+        created: state.created,
+        model: String(model ?? ""),
+        choices: [],
+        usage: lastUsage,
+      })
     }
     enqueue("data: [DONE]\n\n")
     finished = true
@@ -824,7 +855,8 @@ function translateStream({
           return
         }
         if (pending.length) {
-          processFrame(pending.shift())
+          const progress = processFrame(pending.shift())
+          if (progress) armIdle()
           continue
         }
         if (readerDone) {
@@ -832,7 +864,7 @@ function translateStream({
           continue
         }
 
-        armIdle()
+        if (!idleTimer) armIdle()
         const next = await Promise.race([
           reader.read().catch((e) => ({ error: e })),
           new Promise((resolve) => {
@@ -840,14 +872,13 @@ function translateStream({
           }),
         ])
         idleResolve = null
-        clearIdle()
 
         if (next?.idle) {
           enqueue(
             errorFrame({
               status: 504,
               code: CODES.upstreamTimeout,
-              message: `小艺Work 上游连续 ${BODY_IDLE_MS}ms 没有真实数据（只有心跳或完全静默）`,
+              message: `小艺Work 上游连续 ${idleMs}ms 没有真实数据（只有心跳或完全静默）`,
             }),
           )
           readerDone = true
@@ -948,40 +979,57 @@ export function wantsStreamOf(source, override) {
 // 把已经读完的帧序列翻成一条 OpenAI 兼容 SSE。
 // AG3/AG1 要求：content-type 兜底路与正文路共用同一套帧翻译，不能各写一套。
 function framesToSse(frames, model, decode) {
-  let state = { id: "", created: Math.floor(Date.now() / 1000), sentRole: false, decode }
-  let finishSeen = false
+  let state = { id: "", created: Math.floor(Date.now() / 1000), sentRoles: new Set(), decode }
   let doneSeen = false
   let lastUsage = null
   let sawPayload = false
   const parts = []
+  const knownChoices = new Set()
+  const finishReasons = new Map()
 
   for (const frame of frames ?? []) {
     if (String(frame?.data ?? "").trim() === "[DONE]") {
       doneSeen = true
       continue
     }
+    if (frame?.parseError) return { error: { status: 502, code: CODES.upstreamError, message: malformedFrameError(frame).message } }
     const json = frameJson(frame)
     if (!json) continue
     const out = translateFrame(json, model, state)
-    state = { id: out.id, created: out.created, sentRole: out.sentRole, decode }
-    if (out.usage) lastUsage = out.usage
+    state = { id: out.id, created: out.created, sentRoles: out.sentRoles, decode }
+    lastUsage = mergeUsage(lastUsage, out.usage)
     if (out.error) return { error: out.error }
     for (const chunk of out.chunks) {
       const choice = chunk.choices?.[0]
       const delta = choice?.delta ?? {}
-      if (choice?.finish_reason) finishSeen = true
+      const choiceIndex = Number.isInteger(choice?.index) ? choice.index : 0
+      knownChoices.add(choiceIndex)
+      if (choice?.finish_reason) finishReasons.set(choiceIndex, choice.finish_reason)
       if (delta.content || delta.reasoning_content) sawPayload = true
       if (Array.isArray(delta.tool_calls) && delta.tool_calls.some((call) => String(call.function?.name ?? "").trim())) {
         sawPayload = true
       }
       if (!choice?.finish_reason && Object.keys(delta).length === 0) continue
+      if (choice?.finish_reason && Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+        const toolDelta = {
+          ...(delta.role ? { role: delta.role } : {}),
+          tool_calls: delta.tool_calls,
+        }
+        parts.push(`data: ${JSON.stringify({
+          ...chunk,
+          choices: [{ ...choice, delta: toolDelta, finish_reason: null }],
+        })}\n\n`)
+        delete delta.role
+        delete delta.tool_calls
+        chunk.choices = [{ ...choice, delta, finish_reason: choice.finish_reason }]
+      }
       parts.push(`data: ${JSON.stringify(chunk)}\n\n`)
     }
   }
 
   if (!sawPayload) {
     return {
-      error: finishSeen || doneSeen
+      error: finishReasons.size || doneSeen
         ? {
             status: 502,
             code: CODES.upstreamError,
@@ -994,7 +1042,8 @@ function framesToSse(frames, model, decode) {
           },
     }
   }
-  if (!finishSeen) {
+  const missingFinish = [...knownChoices].filter((choiceIndex) => !finishReasons.has(choiceIndex))
+  if (missingFinish.length) {
     if (!doneSeen) {
       return {
         error: {
@@ -1004,15 +1053,16 @@ function framesToSse(frames, model, decode) {
         },
       }
     }
-    parts.push(
-      `data: ${JSON.stringify({
+    for (const choiceIndex of missingFinish.sort((a, b) => a - b)) {
+      finishReasons.set(choiceIndex, "stop")
+      parts.push(`data: ${JSON.stringify({
         id: state.id,
         object: "chat.completion.chunk",
         created: state.created,
         model: String(model ?? ""),
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      })}\n\n`,
-    )
+        choices: [{ index: choiceIndex, delta: {}, finish_reason: "stop" }],
+      })}\n\n`)
+    }
   }
   if (lastUsage) {
     parts.push(
@@ -1078,23 +1128,6 @@ export async function fresherCredential(auth, getAuth, readLocalCredential = rea
   }
 }
 
-function sleepUnlessAborted(ms, signal) {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve()
-      return
-    }
-    function finish() {
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", finish)
-      resolve()
-    }
-    const timer = setTimeout(finish, ms)
-    signal?.addEventListener("abort", finish, { once: true })
-    if (signal?.aborted) finish()
-  })
-}
-
 import { decodeToolName, encodeToolName, normalizeTools } from "./tool-schema.mjs"
 
 const ERROR_BODY_LIMIT = 64 * 1024
@@ -1105,9 +1138,16 @@ async function readBoundedText(response, signal, { limit = ERROR_BODY_LIMIT, tim
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let text = ""
+  let bytes = 0
   let done = false
-  const deadline = AbortSignal.timeout(timeoutMs)
-  const combined = signal ? AbortSignal.any([deadline, signal]) : deadline
+  let readError = null
+  const cap = Number.isFinite(limit) && limit > 0 ? limit : ERROR_BODY_LIMIT
+  const ms = Number(timeoutMs)
+  const deadline =
+    Number.isFinite(ms) && ms > 0
+      ? AbortSignal.timeout(Math.min(ms, 2_147_483_647))
+      : null
+  const combined = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline || signal
   const onAbort = () => {
     try {
       const promise = reader.cancel()
@@ -1115,24 +1155,53 @@ async function readBoundedText(response, signal, { limit = ERROR_BODY_LIMIT, tim
     } catch {
     }
   }
-  combined.addEventListener("abort", onAbort, { once: true })
-  if (combined.aborted) onAbort()
+  combined?.addEventListener("abort", onAbort, { once: true })
+  if (combined?.aborted) onAbort()
   try {
-    while (!done && text.length < limit) {
+    while (!done && bytes < cap) {
       const chunk = await reader.read()
       done = chunk.done === true
-      if (chunk.value) text += decoder.decode(chunk.value, { stream: true })
+      if (!chunk.value) continue
+      const remaining = cap - bytes
+      const value =
+        chunk.value.byteLength > remaining ? chunk.value.subarray(0, remaining) : chunk.value
+      bytes += value.byteLength
+      text += decoder.decode(value, { stream: true })
+      if (chunk.value.byteLength > remaining) {
+        done = true
+        onAbort()
+        if (cap > ERROR_BODY_LIMIT) {
+          throw upstreamError(`小艺Work 上游响应体超过 ${cap} 字节上限，已停止读取`, 502, {
+            code: CODES.upstreamError,
+          })
+        }
+      }
     }
     text += decoder.decode()
-  } catch {
+  } catch (error) {
+    readError = error
   } finally {
     try {
-      combined.removeEventListener("abort", onAbort)
+      combined?.removeEventListener("abort", onAbort)
     } catch {
     }
     if (!done) onAbort()
   }
-  return text.slice(0, limit)
+  if (signal?.aborted) {
+    throw upstreamError("请求已被调用方取消", 499, { code: CODES.aborted })
+  }
+  if (deadline?.aborted) {
+    throw upstreamError(`读取小艺Work 上游响应体超过 ${ms}ms`, 504, {
+      code: CODES.upstreamTimeout,
+    })
+  }
+  if (readError?.name === "ApiError") throw readError
+  if (readError) {
+    throw upstreamError(`读取小艺Work 上游响应体失败：${String(readError?.message ?? readError)}`, 503, {
+      code: CODES.upstreamUnavailable,
+    })
+  }
+  return text
 }
 
 function businessErrorOf(value) {
@@ -1268,50 +1337,37 @@ export async function forwardChat({
   }
 
   const wantsStream = wantsStreamOf(parsed, stream)
+  const askedChoices = Number(parsed?.n)
+  const expectedChoices =
+    Number.isInteger(askedChoices) && askedChoices > 0 && askedChoices <= 16 ? askedChoices : 1
 
-  const sendWithTimeoutRetry = async (snapshot) => {
-    for (let attempt = 1; attempt <= TIMEOUT_RETRY_LIMIT; attempt += 1) {
-      // 每次 attempt 单独的「响应头」预算：headers 到手就 clearTimeout，
-      // body 阶段改由空闲看门狗兜（否则长回答会在总超时处被拦腰 abort）。
-      const gate = new AbortController()
-      const timer = setTimeout(
-        () => gate.abort(new DOMException("响应头超时", "TimeoutError")),
-        CONNECT_TIMEOUT_MS,
-      )
-      timer.unref?.()
-      const attemptSignal = signal ? AbortSignal.any([gate.signal, signal]) : gate.signal
+  // 生成请求不是幂等操作：HTTP 408 只如实返回，不自动重发。
+  const sendOnce = async (snapshot) => {
+    // 「响应头」预算：headers 到手就 clearTimeout，body 阶段改由空闲看门狗兜。
+    const gate = new AbortController()
+    const timer = setTimeout(
+      () => gate.abort(new DOMException("响应头超时", "TimeoutError")),
+      CONNECT_TIMEOUT_MS,
+    )
+    timer.unref?.()
+    const attemptSignal = signal ? AbortSignal.any([gate.signal, signal]) : gate.signal
 
-      let response
-      try {
-        response = await getFetch()(chatUrl(), {
-          method: "POST",
-          headers: authHeaders(snapshot),
-          body: payload,
-          signal: attemptSignal,
-        })
-      } catch (e) {
-        clearTimeout(timer)
-        return { error: fetchFailure(e, signal) }
-      }
+    try {
+      const response = await getFetch()(chatUrl(), {
+        method: "POST",
+        headers: authHeaders(snapshot),
+        body: payload,
+        signal: attemptSignal,
+      })
+      return { response }
+    } catch (e) {
+      return { error: fetchFailure(e, signal) }
+    } finally {
       clearTimeout(timer)
-      if (response.status !== 408) return { response }
-
-      const text = await readBoundedText(response, signal)
-      if (attempt === TIMEOUT_RETRY_LIMIT) {
-        const mapped = mapUpstreamError(408, text, response.headers)
-        return {
-          error: {
-            ...mapped,
-            message: `${mapped.message}（HTTP 408，已重试 ${attempt - 1} 次）`,
-          },
-        }
-      }
-      await sleepUnlessAborted(TIMEOUT_RETRY_BACKOFF_MS[attempt - 1] ?? 0, signal)
-      if (signal?.aborted) return { error: fetchFailure(null, signal) }
     }
   }
 
-  const sendOutcome = await sendWithTimeoutRetry(auth)
+  const sendOutcome = await sendOnce(auth)
   if (sendOutcome.error) return httpError(sendOutcome.error)
   let response = sendOutcome.response
 
@@ -1319,7 +1375,7 @@ export async function forwardChat({
     const firstText = await readBoundedText(response, signal)
     const fresher = await fresherCredential(auth, getAuth, readLocalCredential)
     if (!fresher) return httpError(mapUpstreamError(401, firstText, response.headers))
-    const retried = await sendWithTimeoutRetry(fresher)
+    const retried = await sendOnce(fresher)
     if (retried.error) return httpError(retried.error)
     response = retried.response
   }
@@ -1383,26 +1439,13 @@ export async function forwardChat({
           return httpError(fetchFailure(e, signal))
         }
       }
-      const out = translateFrame(normalized, model, {
-        id: "",
-        created: Math.floor(Date.now() / 1000),
-        sentRole: false,
-      })
-      const parts = out.chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
-      if (out.usage) {
-        parts.push(
-          `data: ${JSON.stringify({
-            id: out.id,
-            object: "chat.completion.chunk",
-            created: out.created,
-            model: String(model ?? normalized.model ?? ""),
-            choices: [],
-            usage: out.usage,
-          })}\n\n`,
-        )
-      }
-      parts.push("data: [DONE]\n\n")
-      return new Response(parts.join(""), {
+      const rendered = framesToSse(
+        [{ json: normalized }, { data: "[DONE]", json: null, parseError: null }],
+        model,
+        decode,
+      )
+      if (rendered.error) return httpError(rendered.error)
+      return new Response(rendered.text, {
         status: 200,
         headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
       })
@@ -1458,13 +1501,31 @@ export async function forwardChat({
 
   let peeked
   try {
-    peeked = await peekFirstFrame(response)
+    peeked = await peekFirstFrame(response, { signal })
   } catch (e) {
     if (e?.name === "ApiError") return httpErrorFromApiError(e)
     return httpError(fetchFailure(e, signal))
   }
 
   const first = peeked.initial[0]
+  if (String(first?.data ?? "").trim() === "[DONE]") {
+    try {
+      await peeked.reader.cancel().catch(() => {})
+    } catch {
+    }
+    return httpError({
+      status: 502,
+      code: CODES.upstreamError,
+      message: "小艺Work 上游只返回了 [DONE]，没有任何正文或工具调用",
+    })
+  }
+  if (first?.parseError) {
+    try {
+      await peeked.reader.cancel().catch(() => {})
+    } catch {
+    }
+    return httpError({ status: 502, code: CODES.upstreamError, message: malformedFrameError(first).message })
+  }
   const firstJson = frameJson(first)
   const firstError = frameErrorOf(firstJson)
   if (firstError) {
@@ -1493,6 +1554,7 @@ export async function forwardChat({
     id: chunkIdOf(firstJson ?? {}),
     created: Math.floor(Date.now() / 1000),
     signal,
+    expectedChoices,
   })
 
   return new Response(bodyStream, {
@@ -1543,3 +1605,12 @@ export function modelsResponse(table) {
 
   return jsonResponse({ object: "list", data })
 }
+
+export { normalizeUsage, parseSseChunk }
+
+export const _test = Object.freeze({
+  peekFirstFrame,
+  translateStream,
+  framesToSse,
+  mergeUsage,
+})

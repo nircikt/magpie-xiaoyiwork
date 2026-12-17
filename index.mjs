@@ -277,18 +277,39 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
   }
   const localIdentityStore = createLocalIdentityStore()
   const manager = createManager({ client: _ctx.client })
+  let panelHandle = null
+  let panelStart = null
+  let disposing = false
   if (_ctx.client?.auth && options.panel !== false) {
     const askedPort = Number(options.panelPort)
     const port = Number.isInteger(askedPort) && askedPort >= 1024 && askedPort <= 65535 ? askedPort : 17356
-    void startPanelServer({ manager, port })
+    panelStart = startPanelServer({ manager, port })
       .then((handle) => {
+        if (disposing) {
+          return handle.dispose().catch(() => null).then(() => null)
+        }
+        panelHandle = handle
         if (handle?.fallbackFrom) {
           void _ctx.client?.app?.log?.({ body: { service: "xiaoyiwork", level: "warn", message: `工作台端口 ${handle.fallbackFrom} 被占用，已在 ${handle.port} 监听；模型服务继续可用。` } })
         }
+        return handle
       })
       .catch((error) => {
         void _ctx.client?.app?.log?.({ body: { service: "xiaoyiwork", level: "warn", message: `工作台端口未就绪（${String(error?.code || error?.message || "未知原因")}）；模型服务继续可用。` } })
+        return null
       })
+  }
+  const dispose = async () => {
+    if (disposing) return
+    disposing = true
+    if (panelStart) await panelStart.catch(() => null)
+    if (panelHandle) {
+      const handle = panelHandle
+      panelHandle = null
+      await handle.dispose().catch(() => {})
+    } else {
+      manager.close?.()
+    }
   }
 
   return {
@@ -498,6 +519,7 @@ export const XiaoyiWorkPlugin = async (_ctx = {}, options = {}) => {
       },
     },
 
+    dispose,
   }
 }
 

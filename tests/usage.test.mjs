@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { buildUsage, usageError } from "../src/usage.mjs"
+import { buildUsage, mergeUsage, normalizeUsage, usageError } from "../src/usage.mjs"
 import { normalizeBillingResponse, normalizePointLedger } from "../src/desktop-api.mjs"
 
 const NOW = new Date()
@@ -289,6 +289,136 @@ test("真实免费档响应（models-quota §3.1）→ 快照 → 卡片，两�
   const usage = buildUsage(snapshot, { ledger: [grant(200)] })
   assert.equal(usage.plan, "小艺体验版")
   assert.equal(usage.windows[0].limit, 200)
+})
+
+test("normalizeUsage：布尔、数组、负数、脏字符串不参与数值转换", () => {
+  assert.deepEqual(
+    normalizeUsage({
+      prompt_tokens: true,
+      completion_tokens: ["5"],
+      total_tokens: -1,
+      input_tokens: "12",
+      output_tokens: "3.5",
+    }),
+    { prompt_tokens: 12, completion_tokens: 3.5, total_tokens: 15.5 },
+  )
+
+  assert.equal(normalizeUsage({ prompt_tokens: true }), null)
+  assert.equal(normalizeUsage({ prompt_tokens: [1] }), null)
+  assert.equal(normalizeUsage({ completion_tokens: { value: 1 } }), null)
+  assert.equal(normalizeUsage({ total_tokens: -3 }), null)
+  assert.equal(normalizeUsage({ total_tokens: "1e3" }), null)
+  assert.equal(normalizeUsage({ total_tokens: "-5" }), null)
+  assert.equal(normalizeUsage({ total_tokens: " " }), null)
+})
+
+test("normalizeUsage：接受 0 与小数，细节字段同样只认有限非负", () => {
+  assert.deepEqual(
+    normalizeUsage({
+      prompt_tokens: 0,
+      completion_tokens: "2.5",
+      total_tokens: "2.5",
+      prompt_tokens_details: { cached_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: "1.2" },
+    }),
+    {
+      prompt_tokens: 0,
+      completion_tokens: 2.5,
+      total_tokens: 2.5,
+      prompt_tokens_details: { cached_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: 1.2 },
+    },
+  )
+
+  assert.deepEqual(
+    normalizeUsage({
+      prompt_tokens: 3,
+      prompt_tokens_details: { cached_tokens: -1 },
+      completion_tokens_details: { reasoning_tokens: true },
+    }),
+    { prompt_tokens: 3 },
+  )
+
+  assert.equal(normalizeUsage(), null)
+  assert.equal(normalizeUsage([]), null)
+  assert.equal(normalizeUsage({}), null)
+})
+
+test("mergeUsage：partial usage 逐字段合并，不覆盖先前完整值", () => {
+  const first = normalizeUsage({
+    prompt_tokens: 10,
+    completion_tokens: 2,
+    total_tokens: 12,
+    prompt_tokens_details: { cached_tokens: 4 },
+  })
+  const completionOnly = normalizeUsage({ completion_tokens: 5 })
+  assert.deepEqual(mergeUsage(first, completionOnly), {
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    total_tokens: 15,
+    prompt_tokens_details: { cached_tokens: 4 },
+  })
+
+  const withDetails = normalizeUsage({
+    completion_tokens: 6,
+    completion_tokens_details: { reasoning_tokens: 3 },
+  })
+  assert.deepEqual(mergeUsage(first, withDetails), {
+    prompt_tokens: 10,
+    completion_tokens: 6,
+    total_tokens: 16,
+    prompt_tokens_details: { cached_tokens: 4 },
+    completion_tokens_details: { reasoning_tokens: 3 },
+  })
+
+  const fullTail = normalizeUsage({ prompt_tokens: 10, completion_tokens: 7, total_tokens: 17 })
+  assert.equal(mergeUsage(first, fullTail).total_tokens, 17)
+  assert.equal(mergeUsage(null, fullTail), fullTail)
+  assert.equal(mergeUsage(first, null), first)
+})
+
+test("mergeUsage：后到 completion 补全时重算派生 total", () => {
+  const first = normalizeUsage({ prompt_tokens: 8, completion_tokens: 1 })
+  const tail = normalizeUsage({ completion_tokens: 43 })
+  assert.deepEqual(mergeUsage(first, tail), {
+    prompt_tokens: 8,
+    completion_tokens: 43,
+    total_tokens: 51,
+  })
+})
+
+test("normalizeBillingResponse：缺 aiPoints 或点数形状变化 → null，不补 0", () => {
+  assert.equal(normalizeBillingResponse({}), null)
+  assert.equal(normalizeBillingResponse({ celiaPremiumPrivilege: { membership: {} } }), null)
+  assert.equal(normalizeBillingResponse({ celiaPremiumPrivilege: { aiPoints: null } }), null)
+  assert.equal(normalizeBillingResponse({ celiaPremiumPrivilege: { aiPoints: [] } }), null)
+  assert.equal(normalizeBillingResponse({ celiaPremiumPrivilege: { aiPoints: {} } }), null)
+  assert.equal(
+    normalizeBillingResponse({
+      celiaPremiumPrivilege: { aiPoints: { unknownPoints: 200 } },
+    }),
+    null,
+  )
+})
+
+test("normalizeBillingResponse：非法点数字段 → null；合法 0 仍保留", () => {
+  const wrap = (aiPoints) => ({ celiaPremiumPrivilege: { aiPoints, membership: { skuGroupName: "x" } } })
+
+  assert.equal(normalizeBillingResponse(wrap({ totalPoints: true })), null)
+  assert.equal(normalizeBillingResponse(wrap({ totalPoints: [200] })), null)
+  assert.equal(normalizeBillingResponse(wrap({ totalPoints: -1 })), null)
+  assert.equal(normalizeBillingResponse(wrap({ freePoints: -1 })), null)
+  assert.equal(normalizeBillingResponse(wrap({ freePoints: true })), null)
+  assert.equal(normalizeBillingResponse(wrap({ memberPoints: 10, freePoints: "bad" })), null)
+
+  assert.deepEqual(normalizeBillingResponse(wrap({ totalPoints: 0 })), {
+    points: 0,
+    membershipName: "x",
+  })
+  assert.deepEqual(normalizeBillingResponse(wrap({ memberPoints: "10", freePoints: 5 })), {
+    points: 15,
+    membershipName: "x",
+  })
 })
 
 test("usageError：只有 error + windows: []，signIn 只透传冻结值", () => {

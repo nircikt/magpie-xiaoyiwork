@@ -407,13 +407,15 @@ test("details：取消结果带机器标记，签到状态不再假称 inactive"
   assert.equal(out.checkin.outcome, "unknown", "取消不能展示成没有签到活动")
 })
 
-test("refresh：在途 claim 返回 ambiguous/do_not_retry，不邀请用户重复点", async () => {
+test("refresh：同实例并发续期共享一次轮换，不重复使用 refresh_token", async () => {
   let release
   const gate = new Promise((r) => { release = r })
   const auth = account()
-  const { manager } = (() => {
-    const client = { auth: { async set() {} } }
+  const { manager, calls } = (() => {
+    const calls = { renew: 0, set: 0 }
+    const client = { auth: { async set() { calls.set += 1 } } }
     return {
+      calls,
       manager: createManager({
         client,
         accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth }],
@@ -421,6 +423,7 @@ test("refresh：在途 claim 返回 ambiguous/do_not_retry，不邀请用户重�
         ledger: async () => [],
         benefits: async () => [],
         renew: async () => {
+          calls.renew += 1
           await gate
           return { access: "bc-3", refresh: "rt-3", expires: NOW + 1000 }
         },
@@ -430,12 +433,105 @@ test("refresh：在途 claim 返回 ambiguous/do_not_retry，不邀请用户重�
   })()
   const one = manager.refresh("acct1")
   await new Promise((r) => setTimeout(r, 10))
-  const two = await manager.refresh("acct1")
-  assert.equal(two.ambiguous, true)
-  assert.equal(two.do_not_retry, true)
-  assert.equal(two.code, "refresh_in_flight")
+  const two = manager.refresh("acct1")
   release()
-  await one
+  const [a, b] = await Promise.all([one, two])
+  assert.equal(a.access, undefined, "返回公开账号摘要而不是凭据")
+  assert.equal(a, b, "共享同一次续期结果")
+  assert.equal(calls.renew, 1)
+  assert.equal(calls.set, 1)
+})
+
+test("refresh：调用方取消后立即收口；已发出的轮换仍落盘；在途 claim 阻止再次轮换", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const calls = { renew: 0, set: 0 }
+  let seenSignal
+  const manager = createManager({
+    client: { auth: { async set() { calls.set += 1 } } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async () => ({ points: 1 }),
+    ledger: async () => [],
+    benefits: async () => [],
+    renew: async (_auth, opts) => {
+      calls.renew += 1
+      seenSignal = opts?.signal
+      await gate
+      return { access: "bc-3", refresh: "rt-3", expires: NOW + 1000 }
+    },
+    now: () => NOW,
+  })
+  const ac = new AbortController()
+  const first = manager.refresh("acct1", { signal: ac.signal })
+  await new Promise((r) => setTimeout(r, 10))
+  ac.abort()
+  const out = await first
+  assert.equal(out.code, "refresh_cancelled")
+  assert.equal(out.do_not_retry, true)
+  assert.equal(seenSignal.aborted, false, "一个调用方取消不能中断共享轮换")
+
+  const secondPromise = manager.refresh("acct1")
+  assert.equal(calls.renew, 1)
+  release()
+  const second = await secondPromise
+  assert.notEqual(second.code, "refresh_cancelled")
+  assert.ok(second.account || second.id, "后加入的无 signal 调用方应拿到共享成功结果")
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(calls.set, 1, "已发出的轮换结果必须落盘，避免旧 refresh_token 再次轮换")
+})
+
+test("refresh：取消发生在发请求前 → 不触碰上游", async () => {
+  const calls = { renew: 0 }
+  const manager = createManager({
+    client: { auth: { async set() {} } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async () => ({ points: 1 }),
+    ledger: async () => [],
+    benefits: async () => [],
+    renew: async () => {
+      calls.renew += 1
+      return { access: "bc-3", refresh: "rt-3", expires: NOW + 1000 }
+    },
+    now: () => NOW,
+  })
+  const ac = new AbortController()
+  const pending = manager.refresh("acct1", { signal: ac.signal })
+  ac.abort()
+  const out = await pending
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(out.code, "refresh_cancelled")
+  assert.equal(calls.renew, 0)
+})
+
+test("refresh：截止时间到点返回 timeout，迟到成功仍落盘", async () => {
+  let release
+  const gate = new Promise((r) => { release = r })
+  const calls = { renew: 0, set: 0 }
+  const manager = createManager({
+    client: { auth: { async set() { calls.set += 1 } } },
+    accounts: async () => [{ key: "xiaoyiwork", id: "acct1", auth: account() }],
+    billing: async () => ({ points: 1 }),
+    ledger: async () => [],
+    benefits: async () => [],
+    refreshTimeoutMs: 20,
+    renew: async () => {
+      calls.renew += 1
+      await gate
+      return { access: "bc-3", refresh: "rt-3", expires: NOW + 1000 }
+    },
+    now: () => NOW,
+  })
+  const out = await manager.refresh("acct1")
+  assert.equal(out.code, "refresh_timeout")
+  assert.equal(out.ambiguous, true)
+  assert.equal(out.do_not_retry, true)
+  const again = await manager.refresh("acct1")
+  assert.equal(again.code, "refresh_timeout", "超时后短窗口内不能永久占住 claim，也不能立刻重发")
+  assert.equal(calls.renew, 1)
+  release()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(calls.renew, 1)
+  assert.equal(calls.set, 1)
 })
 
 test("refresh：明确的 401 判为 refresh_rejected 且 do_not_retry", async () => {

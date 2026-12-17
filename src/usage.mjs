@@ -3,6 +3,101 @@ const POINT_NAME = "点数"
 const POINT_UNIT = "点数"
 
 const EXPIRY_RE = /有效期至[:：]\s*(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/
+const DECIMAL_RE = /^(?:\d+\.?\d*|\.\d+)$/
+
+function finiteNonNegative(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : null
+  }
+  if (typeof value === "string") {
+    const text = value.trim()
+    if (!DECIMAL_RE.test(text)) return null
+    const number = Number(text)
+    return Number.isFinite(number) && number >= 0 ? number : null
+  }
+  return null
+}
+
+function firstFiniteNonNegative(...values) {
+  for (const value of values) {
+    const number = finiteNonNegative(value)
+    if (number !== null) return number
+  }
+  return null
+}
+
+// usage 字段只接受有限非负数。布尔、数组、对象、负数和脏字符串一律视为缺失，
+// 避免 Number(true) / Number([]) / Number("-5") 这类隐式转换污染计费统计。
+export function normalizeUsage(usage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null
+
+  const prompt = firstFiniteNonNegative(usage.prompt_tokens, usage.input_tokens)
+  const completion = firstFiniteNonNegative(usage.completion_tokens, usage.output_tokens)
+  let total = firstFiniteNonNegative(usage.total_tokens)
+  if (total === null && prompt !== null && completion !== null) total = prompt + completion
+
+  const out = {}
+  if (prompt !== null) out.prompt_tokens = prompt
+  if (completion !== null) out.completion_tokens = completion
+  if (total !== null) out.total_tokens = total
+  if (!Object.keys(out).length) return null
+
+  const details = usage.prompt_tokens_details
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const cached = finiteNonNegative(details.cached_tokens)
+    if (cached !== null) out.prompt_tokens_details = { cached_tokens: cached }
+  }
+  const completionDetails = usage.completion_tokens_details
+  if (completionDetails && typeof completionDetails === "object" && !Array.isArray(completionDetails)) {
+    const reasoning = finiteNonNegative(completionDetails.reasoning_tokens)
+    if (reasoning !== null) out.completion_tokens_details = { reasoning_tokens: reasoning }
+  }
+  return out
+}
+
+// 上游的 usage 常在前几帧不完整，后帧只补部分字段。逐字段合并，不能整块覆盖，
+// 否则先到的 prompt_tokens 会被只有 completion_tokens 的尾帧抹掉。
+export function mergeUsage(previous, next) {
+  if (!previous) return next ?? null
+  if (!next) return previous
+
+  const merged = { ...previous }
+  for (const key of ["prompt_tokens", "completion_tokens", "total_tokens"]) {
+    if (next[key] !== null && next[key] !== undefined) merged[key] = next[key]
+  }
+  // total 是 prompt+completion 的派生值时，后到帧补全一侧后必须重算；
+  // 否则会得到 prompt=8、completion=43、total=9 这类污染 usage.jsonl 的结果。
+  if (
+    next.total_tokens === null ||
+    next.total_tokens === undefined
+  ) {
+    if (merged.prompt_tokens !== null && merged.prompt_tokens !== undefined &&
+        merged.completion_tokens !== null && merged.completion_tokens !== undefined) {
+      merged.total_tokens = merged.prompt_tokens + merged.completion_tokens
+    }
+  }
+  if (
+    next.prompt_tokens_details &&
+    typeof next.prompt_tokens_details === "object" &&
+    !Array.isArray(next.prompt_tokens_details)
+  ) {
+    merged.prompt_tokens_details = {
+      ...(previous.prompt_tokens_details || {}),
+      ...next.prompt_tokens_details,
+    }
+  }
+  if (
+    next.completion_tokens_details &&
+    typeof next.completion_tokens_details === "object" &&
+    !Array.isArray(next.completion_tokens_details)
+  ) {
+    merged.completion_tokens_details = {
+      ...(previous.completion_tokens_details || {}),
+      ...next.completion_tokens_details,
+    }
+  }
+  return merged
+}
 
 function roundPoints(value) {
   const number = Number(value)

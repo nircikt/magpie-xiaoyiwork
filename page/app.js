@@ -58,4 +58,5 @@ $('check').onclick=()=>busy(async()=>{if(!selected())throw new Error('请先登�
 $('account').onchange=()=>busy(async()=>{details=null;detailsError='';render();await loadDetails()})
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(x=>x.setAttribute('aria-selected',String(x===b)));render()})
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopPoll();else if(loginId)void poll()})
+addEventListener('pagehide',()=>{try{void fetch(new URL('api/token/release',location.href),{method:'POST',headers:{'Content-Type':'application/json','X-Xiaoyi-Token':WORKSPACE_TOKEN},body:'{}',keepalive:true})}catch{}})
 void reload().catch(e=>notice(e.message,true))

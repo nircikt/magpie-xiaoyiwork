@@ -56,13 +56,19 @@ export function parseAccountImport(input, nowMs = Date.now()) {
   if (!access || !uid || !deviceId || !validDateMs(expires) || expires <= nowMs) throw new Error("账号 JSON 需要有效的 access、uid、deviceId、expires（毫秒时间戳）")
   return { type: "oauth", access, uid, refresh: String(value.refresh || value.refreshToken || ""), expires, accountId: safeName(value), metadata: { deviceId, credentialCreatedAt: Number(value.metadata?.credentialCreatedAt || value.createdAt) || nowMs } }
 }
-export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, now = () => Date.now() } = {}) {
+export function createManager({ client, accounts = readAccounts, login = beginBrowserLogin, qrLogin = beginQrLogin, localImport = importFromClient, renew = refreshAccount, billing = fetchBilling, ledger = fetchPointLedger, benefits = fetchBenefits, refreshTimeoutMs = 60_000, now = () => Date.now() } = {}) {
   const cache = new Map(), pending = new Map(), epochs = new Map(), lastGood = new Map(), jobs = new Map(), history = []
   // 单飞任务自身也必须有上限，且每一轮带序号：被 refresh 顶掉的旧轮不许写缓存。
   const DETAILS_DEADLINE_MS = 45_000
+  const REFRESH_DEADLINE_MS =
+    Number.isFinite(Number(refreshTimeoutMs)) && Number(refreshTimeoutMs) > 0
+      ? Number(refreshTimeoutMs)
+      : 60_000
   const latestSeq = new Map()
   const refreshFlights = new Map()
+  const refreshBlocked = new Map()
   let activeLogin = null
+  let closed = false
   const record = row => { history.unshift({ at: new Date(now()).toISOString(), ...row }); history.splice(100) }
   const bumpEpoch = (id) => {
     const next = (epochs.get(id) || 0) + 1
@@ -266,50 +272,113 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
   }
   async function importLocal(signal) { return save(await localImport({ signal })) }
   async function importJson(input) { return save(parseAccountImport(input, now())) }
-  async function refresh(id) {
+  const refreshCancelled = (code, error) => ({
+    ambiguous: true,
+    do_not_retry: true,
+    code,
+    error,
+  })
+  function rideRefresh(flight, signal) {
+    if (!signal) return flight.visible
+    if (signal.aborted) {
+      return Promise.resolve(refreshCancelled("refresh_cancelled", "续期请求已取消"))
+    }
+    return Promise.race([
+      flight.visible,
+      new Promise((resolve) => {
+        const onAbort = () => resolve(refreshCancelled("refresh_cancelled", "续期请求已取消"))
+        signal.addEventListener("abort", onAbort, { once: true })
+        const done = () => signal.removeEventListener("abort", onAbort)
+        flight.visible.then(done, done)
+      }),
+    ])
+  }
+  async function refresh(id, options = {}) {
     const entry = await find(id)
     const token = String(entry.auth.refresh ?? "")
     if (!token) throw Object.assign(new Error("这个账号没有可用的续期凭据，请重新登录"), { code: "no_refresh_token" })
     // 幂等键用 refresh_token 而不是 uid：同一账号换了令牌就是另一笔写入。
     const claim = `${id}:${digest(token)}`
-    if (refreshFlights.has(claim)) {
-      return {
-        ambiguous: true,
-        do_not_retry: true,
-        code: "refresh_in_flight",
-        error: "这个账号正在续期中，请等当前这次结束后刷新工作台",
+    const signal = options?.signal
+    const active = refreshFlights.get(claim)
+    if (active) return rideRefresh(active, signal)
+    const blocked = refreshBlocked.get(claim)
+    if (blocked && blocked.until > now()) return blocked.value
+    if (blocked) refreshBlocked.delete(claim)
+    if (signal?.aborted) return refreshCancelled("refresh_cancelled", "续期请求已取消")
+
+    const controller = new AbortController()
+    const deadline = setTimeout(
+      () => controller.abort(new DOMException("账号续期超时", "TimeoutError")),
+      REFRESH_DEADLINE_MS,
+    )
+    deadline.unref?.()
+    const abortValue = () =>
+      controller.signal.reason?.name === "TimeoutError"
+        ? refreshCancelled("refresh_timeout", "续期超时；refresh_token 可能已经轮换，请重新登录")
+        : refreshCancelled("refresh_cancelled", "续期已取消；refresh_token 可能已经轮换，请重新登录")
+    const flight = { claim, controller, work: null, visible: null }
+    let resolveAborted
+    const onControllerAbort = () => {
+      const value = abortValue()
+      if (controller.signal.reason?.name === "TimeoutError") {
+        refreshBlocked.set(claim, { until: now() + REFRESH_DEADLINE_MS, value })
+        if (refreshFlights.get(claim) === flight) refreshFlights.delete(claim)
       }
+      resolveAborted?.(value)
     }
-    refreshFlights.set(claim, now())
-    try {
-      let next
+    const aborted = new Promise((resolve) => {
+      resolveAborted = resolve
+      controller.signal.addEventListener("abort", onControllerAbort, { once: true })
+    })
+
+    const work = Promise.resolve().then(async () => {
       try {
-        next = await renew(entry.auth)
-      } catch (e) {
-        const status = Number(e?.upstreamStatus || e?.status || 0)
-        const definite = status === 400 || status === 401 || status === 403
-        // 已发出的轮换请求失败：上游可能已经把 refresh_token 换掉了，
-        // 再点一次就是拿废令牌打上游，所以必须给机器可读的 do_not_retry。
-        throw Object.assign(
-          new Error(
-            definite
-              ? "续期凭据已失效，请在工作台重新登录"
-              : "续期结果未知，refresh_token 可能已经轮换；请重新登录，不要重复点续期",
-          ),
-          {
-            code: definite ? "refresh_rejected" : "refresh_ambiguous",
-            ambiguous: !definite,
-            do_not_retry: true,
-          },
-        )
+        if (controller.signal.aborted) return abortValue()
+        let dispatched = false
+        let next
+        try {
+          dispatched = true
+          next = await renew(entry.auth, { signal: controller.signal })
+        } catch (e) {
+          if (controller.signal.aborted) return abortValue()
+          const status = Number(e?.upstreamStatus || e?.status || 0)
+          const definite = status === 400 || status === 401 || status === 403
+          // 已发出的轮换请求失败：上游可能已经把 refresh_token 换掉了，
+          // 再点一次就是拿废令牌打上游，所以必须给机器可读的 do_not_retry。
+          throw Object.assign(
+            new Error(
+              definite
+                ? "续期凭据已失效，请在工作台重新登录"
+                : "续期结果未知，refresh_token 可能已经轮换；请重新登录，不要重复点续期",
+            ),
+            {
+              code: definite ? "refresh_rejected" : "refresh_ambiguous",
+              ambiguous: !definite,
+              do_not_retry: true,
+            },
+          )
+        }
+        if (closed) return abortValue()
+        if (!next?.access) throw new Error("尚未取得续期凭据，请重新登录")
+        const live = await find(id)
+        if (live.auth.access !== entry.auth.access) throw new Error("账号状态已更新，请刷新工作台后重试")
+        const saved = await save({ ...entry.auth, ...next, uid: entry.auth.uid }, entry)
+        // 请求已发出后取消：上游的一次性 token 可能已经轮换，迟到的成功结果仍要落盘，
+        // 否则本地拿着旧 token 再点一次才是真正的重复轮换。
+        return controller.signal.aborted && dispatched ? abortValue() : saved
+      } finally {
+        clearTimeout(deadline)
+        controller.signal.removeEventListener("abort", onControllerAbort)
+        // 只有真正发起轮换的这一轮能释放 claim；调用方先取消时仍保留到 renew 落地，
+        // 避免同一实例马上拿旧 refresh_token 再转一次。
+        if (refreshFlights.get(claim) === flight) refreshFlights.delete(claim)
       }
-      if (!next?.access) throw new Error("尚未取得续期凭据，请重新登录")
-      const live = await find(id)
-      if (live.auth.access !== entry.auth.access) throw new Error("账号状态已更新，请刷新工作台后重试")
-      return save({ ...entry.auth, ...next, uid: entry.auth.uid }, entry)
-    } finally {
-      refreshFlights.delete(claim)
-    }
+    })
+    flight.work = work
+    flight.visible = Promise.race([work, aborted])
+    refreshFlights.set(claim, flight)
+    return rideRefresh(flight, signal)
   }
   async function finish(job, value) {
     if (job.running) throw new Error("登录正在完成，请稍候")
@@ -350,6 +419,18 @@ export function createManager({ client, accounts = readAccounts, login = beginBr
     if (job?.status === "waiting") { job.controller.abort(); clearTimeout(job.timer); job.status = "cancelled"; delete job.flow; delete job.url; if(activeLogin === id) activeLogin = null }
     return { status: job?.status || "missing" }
   }
-  function close() { for(const job of jobs.values()) { clearTimeout(job.timer); job.controller.abort() } activeLogin = null }
+  function close() {
+    closed = true
+    for (const job of jobs.values()) {
+      clearTimeout(job.timer)
+      job.controller.abort()
+    }
+    for (const flight of refreshFlights.values()) {
+      flight.controller.abort(new DOMException("工作台已关闭", "AbortError"))
+    }
+    refreshFlights.clear()
+    refreshBlocked.clear()
+    activeLogin = null
+  }
   return { state, details, check, importLocal, importJson, refresh, startLogin, callback, cancelLogin, close }
 }

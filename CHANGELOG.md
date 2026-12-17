@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.0.11 — 2026-12-18
+
+### 修复：协议稳定性、取消语义与工作台生命周期
+
+- SSE 解析拆到 `src/sse.mjs`，按空行调度事件，支持 BOM、CRLF/CR、`event` / `retry` / `id` 与多行 `data`；坏 JSON 帧明确报 `upstream_error`，不再静默丢正文。
+- 首帧增加独立的 45 秒绝对 deadline；正文 idle 只由真实 content / reasoning / tool_calls / usage / finish 续期，纯 keepalive 不再无限挂住请求。
+- 流式 `n>1` 的工具调用按 choice 独立聚合，相同 tool index 不再跨 choice 串参数；工具调用后直接 `[DONE]` 会先冲刷工具调用并补 `stop`。
+- 生成型 `/chat/completions` 的 HTTP 408 改为如实返回 504，不再自动重发，避免重复生成与计费歧义。
+- 正文读取按真实 UTF-8 字节限流，保留 abort / timeout / stream reset 真因；错误体读取失败不会覆盖真实 429/403，调用方取消固定为 499，空 JSON completion 不再伪装成成功的空流。
+- usage 只接受有限非负数并按字段合并；额度缺少点数对象时不再补 0；积分流水按 `total` 分页、校验 `currentPage`/页指纹去重，支持取消。
+- 模型级 403 只搁置模型，账号级能力 403 才转 1 秒短 rest。
+- 工作台 listener 增加幂等启动、manager 身份校验、fallback 复用和 `dispose` 收尾；页面卸载主动释放令牌；续期增加单飞、请求取消与 60 秒默认超时，超时后不会永久占住 claim。
+
 ## 1.0.10 — 2026-12-18
 
 ### 精简：移除全部本机工具桥

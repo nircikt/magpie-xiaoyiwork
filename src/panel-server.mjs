@@ -5,7 +5,18 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 const PLUGIN = "magpie-xiaoyiwork-unified"
-const servers = new Map()
+const STATE_KEY = Symbol.for("magpie.xiaoyiwork.panel.state")
+const shared =
+  globalThis[STATE_KEY] ??
+  (globalThis[STATE_KEY] = {
+    servers: new Map(),
+    inFlightStarts: new WeakMap(),
+    owner: randomBytes(8).toString("hex"),
+  })
+const servers = shared.servers
+const inFlightStarts = shared.inFlightStarts
+// 同一进程内的工作台属于哪一份插件实例，用它避免把别的进程/旧模块的监听当成自己的。
+const PROCESS_OWNER = shared.owner
 
 // 端口交接：探针要区分「确认是别人」和「还没探出来」，不能把一次网络抖动当成对方不存在。
 const PROBE_TIMEOUT_MS = 1200
@@ -32,7 +43,12 @@ async function packageVersion() {
 }
 
 export async function panelIdentity() {
-  return { plugin: PLUGIN, version: await packageVersion(), storage: storageIdentity() }
+  return {
+    plugin: PLUGIN,
+    version: await packageVersion(),
+    storage: storageIdentity(),
+    owner: PROCESS_OWNER,
+  }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.())
@@ -51,7 +67,8 @@ export async function probePanel(port, identity, host = "127.0.0.1") {
       if (!body || typeof body !== "object") return "alien"
       return body.plugin === identity.plugin &&
         body.version === identity.version &&
-        body.storage === identity.storage
+        body.storage === identity.storage &&
+        body.owner === identity.owner
         ? "match"
         : "alien"
     } catch {
@@ -164,14 +181,86 @@ async function listen(host, port, handler) {
 export async function startPanelServer({ manager, port = 17356, host = "127.0.0.1" } = {}) {
   if (host !== "127.0.0.1" && host !== "localhost") throw new Error("工作台仅监听本机环回地址")
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("工作台端口需要是 0–65535 的整数")
+  if (!manager || (typeof manager !== "object" && typeof manager !== "function")) {
+    throw new Error("工作台缺少 manager")
+  }
+  // 同一 manager、同一请求端口的并发启动必须收敛到同一个句柄。
+  if (port !== 0) {
+    let pending = inFlightStarts.get(manager)
+    if (!pending) {
+      pending = new Map()
+      inFlightStarts.set(manager, pending)
+    }
+    const running = pending.get(port)
+    if (running) return running
+    const task = startPanel({ manager, port, host }).finally(() => {
+      if (pending.get(port) === task) pending.delete(port)
+      if (!pending.size) inFlightStarts.delete(manager)
+    })
+    pending.set(port, task)
+    return task
+  }
+  return startPanel({ manager, port, host })
+}
+
+async function startPanel({ manager, port, host }) {
   const identity = await panelIdentity()
+
+  const ownerHandle = (candidate) =>
+    candidate &&
+    !candidate.closed &&
+    candidate.manager === manager &&
+    (port === 0 || candidate.requestedPort === port)
+  const localAt = (candidatePort) => {
+    for (const handle of servers.values()) {
+      if (!handle.closed && handle.port === candidatePort) return handle
+    }
+    return null
+  }
+
+  // 已由同一个 manager 启动过：先探活，活着就直接返回原句柄（含 fallback 端口）。
+  if (port !== 0) {
+    for (const handle of servers.values()) {
+      if (!ownerHandle(handle)) continue
+      const state = await probePanel(handle.port, identity)
+      if (state === "alien") {
+        if (!handle.reused) await handle.close().catch(() => {})
+        if (servers.get(handle.port) === handle) servers.delete(handle.port)
+        continue
+      }
+      // follower 只是一张转租凭据：探针说不清它是否还活着时不能继续复用。
+      if (state === "unknown" && handle.reused) {
+        handle.closed = true
+        if (servers.get(handle.port) === handle) servers.delete(handle.port)
+        continue
+      }
+      // 本进程 owner 的 server 已被关闭时，缓存句柄不能继续冒充可用监听。
+      if (state === "unknown" && !handle.reused && handle.server?.listening === false) {
+        handle.closed = true
+        if (servers.get(handle.port) === handle) servers.delete(handle.port)
+        continue
+      }
+      return handle
+    }
+
+    // 旧插件实例仍占着本地端口时，先关掉它，再让新 manager 接管同一端口。
+    for (const handle of [...servers.values()]) {
+      if (handle.closed || handle.manager === manager) continue
+      if (handle.port !== port && handle.requestedPort !== port) continue
+      if (!handle.reused) await handle.close().catch(() => {})
+      if (servers.get(handle.port) === handle) servers.delete(handle.port)
+    }
+  }
 
   // 缓存句柄只有在原实例仍活着、且占用者仍是同版本同账号库的本插件工作台时才有效。
   if (port && servers.has(port)) {
     const cached = servers.get(port)
     if (cached.closed) servers.delete(port)
-    else if ((await probePanel(port, identity)) === "match") return cached
-    else if (servers.get(port) === cached) servers.delete(port)
+    else if (cached.manager === manager && (await probePanel(port, identity)) === "match") return cached
+    else {
+      if (!cached.reused) await cached.close().catch(() => {})
+      if (servers.get(port) === cached) servers.delete(port)
+    }
   }
 
   const [template, js, css] = await Promise.all(
@@ -284,7 +373,8 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
       return
     }
     if (path === "/api/hello" && req.method === "GET") return json(200, identity)
-    if (!matchToken(req.headers["x-xiaoyi-token"])) {
+    const providedToken = String(req.headers["x-xiaoyi-token"] ?? "")
+    if (!matchToken(providedToken)) {
       return json(403, { code: "token_required", error: "工作台会话需要刷新" })
     }
     try {
@@ -302,11 +392,15 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
       res.once("close", onAbort)
       const signal = controller.signal
       const routes = {
+        "/api/token/release": () => {
+          tokens.delete(providedToken)
+          return { ok: true }
+        },
         "/api/details": () => manager.details(body.id, { refresh: body.refresh === true, signal }),
         "/api/check": () => manager.check(body.id, { signal }),
         "/api/import/local": () => manager.importLocal(signal),
         "/api/import/json": () => manager.importJson(body.account),
-        "/api/refresh": () => manager.refresh(body.id),
+        "/api/refresh": () => manager.refresh(body.id, { signal }),
         "/api/login": () => manager.startLogin(body.mode === "qr" ? "qr" : "browser"),
         "/api/login/callback": () => manager.callback(body.id, body.value),
         "/api/login/cancel": () => manager.cancelLogin(body.id),
@@ -363,15 +457,24 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
         // 只有确认「是同一个本插件、同版本、同账号库」才接管；三态 unknown 也走顺延。
         const state = await probePanel(candidate, identity)
         if (state === "match" && candidate === port) {
+          const existing = localAt(candidate)
+          if (existing && existing.manager !== manager) continue
           const handle = {
             port: candidate,
+            requestedPort: port,
             address: `http://${host}:${candidate}`,
             reused: true,
             follower: true,
             closed: false,
+            manager,
+            server: null,
             close: async () => {
               handle.closed = true
               if (servers.get(candidate) === handle) servers.delete(candidate)
+              try {
+                manager.close?.()
+              } catch {
+              }
             },
             dispose: async () => {
               await handle.close()
@@ -398,28 +501,35 @@ export async function startPanelServer({ manager, port = 17356, host = "127.0.0.
   server.unref()
   const handle = {
     port: actualPort,
+    requestedPort: port,
     address: `http://${host}:${actualPort}`,
     reused: false,
     fallbackFrom,
     closed: false,
+    manager,
+    server,
     async close() {
-      if (handle.closed) return
-      handle.closed = true
-      tokens.clear()
-      if (servers.get(actualPort) === handle) servers.delete(actualPort)
-      try {
-        manager.close?.()
-      } catch {
-      }
-      for (const extra of extraServers) {
-        extra.closeAllConnections?.()
+      if (handle.closing) return handle.closing
+      handle.closing = (async () => {
+        if (handle.closed) return
+        handle.closed = true
+        tokens.clear()
+        if (servers.get(actualPort) === handle) servers.delete(actualPort)
         try {
-          extra.close()
+          manager.close?.()
         } catch {
         }
-      }
-      server.closeAllConnections?.()
-      await new Promise((resolve) => server.close(resolve))
+        for (const extra of extraServers) {
+          extra.closeAllConnections?.()
+          try {
+            extra.close()
+          } catch {
+          }
+        }
+        server.closeAllConnections?.()
+        await new Promise((resolve) => server.close(resolve))
+      })()
+      return handle.closing
     },
     dispose: async () => handle.close(),
     stats: () => ({ tokens: tokens.size, rejectedIssues, extraServers: extraServers.length }),

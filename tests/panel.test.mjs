@@ -72,6 +72,24 @@ test("工作台：CSP 禁止嵌套、Origin 白名单放行、OPTIONS 带 ACAO",
   assert.match((pre.headers.get("vary") || "").toLowerCase(), /origin/)
 })
 
+test("页面卸载主动释放令牌，不等 6 小时 TTL", async () => {
+  const before = server.stats().tokens
+  const page = await fetch(`${base}/`)
+  const token = tokenOf(await page.text())
+  assert.equal(server.stats().tokens, before + 1)
+
+  const released = await fetch(`${base}/api/token/release`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "X-Xiaoyi-Token": token },
+    body: "{}",
+  })
+  assert.equal(released.status, 200)
+  assert.equal(server.stats().tokens, before)
+
+  const denied = await fetch(`${base}/api/state`, { headers: { "X-Xiaoyi-Token": token } })
+  assert.equal(denied.status, 403)
+})
+
 test("工作台：嵌入型请求不给页面令牌，防远程 no-cors 灌满令牌池", async () => {
   const res = await fetch(`${base}/`, {
     headers: { "Sec-Fetch-Dest": "image", "Sec-Fetch-Site": "cross-site" },
@@ -199,6 +217,122 @@ test("关闭工作台会同时通知 manager 收尾", async () => {
   const extra = await startPanelServer({ manager: fakeManager, port: 0 })
   await extra.close()
   assert.ok(fakeManager.closes >= 1)
+})
+
+test("同一 manager 同一端口幂等启动：返回同一监听，不新增端口", async () => {
+  const { createServer } = await import("node:http")
+  const probe = createServer()
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const manager = { ...fakeManager, closes: 0 }
+  const first = await startPanelServer({ manager, port })
+  const second = await startPanelServer({ manager, port })
+  assert.equal(second, first)
+  assert.equal((await fetch(`${first.address}/api/hello`)).status, 200)
+  await first.close()
+})
+
+test("热重载：新 manager 接管同一端口，旧本地监听被关闭", async () => {
+  const { createServer } = await import("node:http")
+  const probe = createServer()
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const oldManager = {
+    ...fakeManager,
+    closes: 0,
+    close() { this.closes += 1 },
+  }
+  const newManager = {
+    ...fakeManager,
+    closes: 0,
+    async state() {
+      return { ...(await fakeManager.state()), accounts: [{ id: "new" }] }
+    },
+  }
+  const first = await startPanelServer({ manager: oldManager, port })
+  const second = await startPanelServer({ manager: newManager, port })
+  assert.notEqual(second, first)
+  assert.equal(first.closed, true)
+  assert.equal(second.port, port)
+  assert.equal(oldManager.closes, 1)
+  const token = tokenOf(await (await fetch(`${second.address}/`)).text())
+  const state = await (await fetch(`${second.address}/api/state`, { headers: { "X-Xiaoyi-Token": token } })).json()
+  assert.equal(state.accounts[0].id, "new")
+  await second.close()
+})
+
+test("模块重载后仍能接管旧监听，不退回端口顺延", async () => {
+  const { createServer } = await import("node:http")
+  const probe = createServer()
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const reloaded = await import(`../src/panel-server.mjs?reload=${Date.now()}`)
+  const first = await startPanelServer({ manager: { ...fakeManager }, port })
+  const second = await reloaded.startPanelServer({ manager: { ...fakeManager }, port })
+  assert.equal(second.port, port)
+  assert.equal(second.fallbackFrom, null)
+  assert.equal(first.closed, true)
+  await second.close()
+})
+
+test("fallback 后重复启动同一 manager：复用原 fallback 端口，不再向后累积", async () => {
+  const { createServer } = await import("node:http")
+  const other = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ plugin: "someone-else" }))
+  })
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve))
+  const port = other.address().port
+  const manager = { ...fakeManager, closes: 0 }
+  try {
+    const first = await startPanelServer({ manager, port })
+    assert.equal(first.fallbackFrom, port)
+    const second = await startPanelServer({ manager, port })
+    assert.equal(second, first)
+    assert.equal(second.port, first.port)
+    await first.close()
+  } finally {
+    other.closeAllConnections?.()
+    await new Promise((resolve) => other.close(resolve))
+  }
+})
+
+test("dispose 幂等关闭监听；浏览器断开时取消经理续期", async () => {
+  let seenSignal
+  let abortedResolve
+  const aborted = new Promise((resolve) => { abortedResolve = resolve })
+  const manager = {
+    ...fakeManager,
+    closes: 0,
+    async refresh(_id, opts) {
+      seenSignal = opts.signal
+      return new Promise((resolve) => {
+        opts.signal.addEventListener("abort", () => {
+          abortedResolve()
+          resolve({ cancelled: true })
+        }, { once: true })
+      })
+    },
+  }
+  const handle = await startPanelServer({ manager, port: 0 })
+  const token = tokenOf(await (await fetch(`${handle.address}/`)).text())
+  const ac = new AbortController()
+  const pending = fetch(`${handle.address}/api/` + "refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Xiaoyi-Token": token },
+    body: JSON.stringify({ id: "a1" }),
+    signal: ac.signal,
+  }).catch(() => null)
+  setTimeout(() => ac.abort(), 20)
+  await pending
+  await aborted
+  assert.equal(seenSignal.aborted, true)
+  await handle.dispose()
+  await handle.dispose()
+  assert.equal(handle.closed, true)
 })
 
 test("登录入口：mode=qr 走扫码流程，缺省走浏览器流程", async () => {

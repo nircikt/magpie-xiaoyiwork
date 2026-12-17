@@ -754,47 +754,7 @@ test("上游 401 authFailed → 401 session_expired + x-magpie-sign-in: expired"
   assert.equal(body.error.message, "Permission denied with the request resource")
 })
 
-test("上游 408（首字节前超时）→ 重试一次拿到 200 SSE，fetch 恰好两次", async () => {
-  let attempt = 0
-  const calls = stubFetch(() => {
-    attempt += 1
-    if (attempt === 1) {
-      return new Response('{"message":"Request Timeout."}', {
-        status: 408,
-        headers: { "content-type": "application/json" },
-      })
-    }
-    return new Response(STREAM_SSE, { status: 200, headers: { "content-type": "text/event-stream" } })
-  })
-  const loader = await makeLoader()
-  const res = await loader.fetch(CHAT_URL, {
-    method: "POST",
-    body: JSON.stringify({
-      model: "LLM_DeepSeekV4_Think",
-      messages: [{ role: "user", content: "hi" }],
-      stream: true,
-    }),
-  })
-
-  assert.equal(res.status, 200)
-  assert.equal(calls.length, 2, "408 后必须重试一次")
-  const retried = JSON.parse(calls[1].init.body)
-  assert.equal(retried.model, "LLM_DeepSeekV4_Think")
-  const headers = new Headers(calls[1].init.headers)
-  assert.equal(headers.get("businessCredential"), "cred-test")
-
-  const text = await res.text()
-  const payloads = ssePayloads(text)
-  assert.equal(payloads.at(-1), "[DONE]")
-  assert.equal(
-    chunksOf(text)
-      .map((chunk) => chunk.choices?.[0]?.delta?.content ?? "")
-      .join(""),
-    "2",
-  )
-})
-
-test("连续 4 次 408 → 504 upstream_timeout，保留厂商原文并带重试次数", async () => {
+test("生成 POST 408 → 504 upstream_timeout，只尝试一次、不自动重发", async () => {
   const calls = stubFetch(
     () =>
       new Response('{"message":"Request Timeout."}', {
@@ -812,46 +772,17 @@ test("连续 4 次 408 → 504 upstream_timeout，保留厂商原文并带重试
     }),
   })
 
-  assert.equal(calls.length, 4, "408 最多 4 次总尝试（首试 + 3 次重试）")
+  assert.equal(calls.length, 1, "生成请求绝不能因为 408 自动重发")
   assert.equal(res.status, 504)
   const body = await res.json()
   assert.equal(body.error.code, "upstream_timeout")
   assert.equal(body.error.status, 504)
   assert.equal(body.error.type, "upstream_error")
   assert.match(body.error.message, /Request Timeout\./)
-  assert.match(body.error.message, /已重试 3 次/)
+  assert.doesNotMatch(body.error.message, /已重试/)
 })
 
-test("408 退避期间调用方取消 → 立即 499 aborted，不再打上游", async () => {
-  const calls = stubFetch(
-    () =>
-      new Response('{"message":"Request Timeout."}', {
-        status: 408,
-        headers: { "content-type": "application/json" },
-      }),
-  )
-  const loader = await makeLoader()
-  const controller = new AbortController()
-  setTimeout(() => controller.abort(), 60)
-  const res = await loader.fetch(CHAT_URL, {
-    method: "POST",
-    body: JSON.stringify({
-      model: "LLM_DeepSeekV4_Think",
-      messages: [{ role: "user", content: "hi" }],
-      stream: true,
-    }),
-    signal: controller.signal,
-  })
-
-  assert.equal(calls.length, 1, "取消后不许再发下一次尝试")
-  assert.equal(res.status, 499)
-  const body = await res.json()
-  assert.equal(body.error.code, "aborted")
-  assert.equal(body.error.status, 499)
-  assert.match(body.error.message, /取消/)
-})
-
-test("只有 408 重试：200 流开始后与其它状态码都只打一次上游", async () => {
+test("200 流开始后与其它状态码都只打一次上游", async () => {
   const okCalls = stubFetch(
     () => new Response(STREAM_SSE, { status: 200, headers: { "content-type": "text/event-stream" } }),
   )
@@ -975,6 +906,7 @@ test("上游无 finish_reason 就 EOF → 504 upstream_timeout 错误帧", async
 test("错误映射：HTTP status / 厂商 error.code → 冻结词表", () => {
   const httpCases = [
     [400, '{"message":"Parameter is not valid. Parameter is [req]."}', 400, "invalid_request"],
+    [400, '{"message":"内容审核不通过，违规内容"}', 400, "audit_blocked"],
     [401, '{"code":"authFailed","desc":"Permission denied with the request resource"}', 401, "session_expired"],
     [402, "{}", 402, "insufficient_quota"],
     [429, "{}", 429, "rate_limited"],
@@ -1000,11 +932,10 @@ test("错误映射：HTTP status / 厂商 error.code → 冻结词表", () => {
     assert.ok(mapped.message.length > 0)
   }
 
-  // U6：账号级能力 403 不是欠费也不是掉登录，转成 429 + 1s 短退避。
+  // U6：模型级 403 只搁置模型；账号级能力 403 才转 429 + 1s 短退避。
   const forbidden = mapUpstreamError(403, '{"message":"model not enabled for this account"}')
-  assert.equal(forbidden.status, 429)
-  assert.equal(forbidden.code, "rate_limited")
-  assert.equal(forbidden.retryAfter, 1)
+  assert.equal(forbidden.status, 403)
+  assert.equal(forbidden.code, "model_not_found")
 
   const frameCases = [
     [{ code: "111110", message: "用户权益校验失败" }, 402, "insufficient_quota"],
@@ -1788,24 +1719,6 @@ test("200 + JSON 正常补全（非 SSE）→ 非流式归一成 chat.completion
   const body = await res.json()
   assert.equal(body.object, "chat.completion")
   assert.equal(body.choices[0].message.content, "hi")
-})
-
-test("408 重试链每次尝试都换 x-magpie-req-id 与 trace（X6）", async () => {
-  const calls = stubFetch(
-    () => new Response('{"message":"Request Timeout."}', { status: 408 }),
-  )
-  const loader = await makeLoader()
-  const res = await loader.fetch(CHAT_URL, {
-    method: "POST",
-    body: JSON.stringify({ model: "LLM_DeepSeekV4_Think", messages: [], stream: true }),
-  })
-  assert.equal(res.status, 504)
-  assert.equal(calls.length, 4)
-  const ids = calls.map((call) => new Headers(call.init.headers).get("x-magpie-req-id"))
-  assert.equal(new Set(ids).size, 4, "每次 attempt 必须重生成 request-id，复用会被上游幂等去重换回旧响应")
-  assert.ok(ids.every(Boolean))
-  const traces = calls.map((call) => new Headers(call.init.headers).get("x-hag-trace-id"))
-  assert.equal(new Set(traces).size, 4, "每次尝试仍要有独立 trace")
 })
 
 test("SSE 多行 data: 事件按规范拼接后解析", async () => {
